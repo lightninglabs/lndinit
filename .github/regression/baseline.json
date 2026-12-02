@@ -1,6 +1,13 @@
 {
-  "_comment": "Performance baseline the gate compares against: the numbers from the last green run on a final lnd release, copied with `run.sh baseline <result.json>` and reviewed in a PR. Empty until the first calibrated run; until then performance metrics are recorded only.",
-  "image_tag": null,
-  "recorded_at": null,
-  "performance": {}
+  "_comment": "Performance baseline recorded by run.sh baseline from a green run; review in a PR.",
+  "image_tag": "v0.1.38-beta-lnd-v0.21.8-beta",
+  "recorded_at": "2026-12-02T04:38:05Z",
+  "performance": {
+    "throughput_pps": 22.727272727272727,
+    "payment_latency_p95_seconds": 0.304063,
+    "invoice_latency_p95_seconds": 0.010695,
+    "latency_source": "runner",
+    "startup_seconds": 97,
+    "rss_bytes_max": 460361728
+  }
 }
