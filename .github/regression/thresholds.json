@@ -20,18 +20,18 @@
   },
   "performance": {
     "release": {
-      "maxThroughputRegressionPct": 30,
-      "maxLatencyP95RegressionPct": 50,
-      "maxInvoiceP95RegressionPct": 50,
-      "maxStartupRegressionPct": 100,
-      "maxRssRegressionPct": 100
+      "maxThroughputRegressionPct": 10,
+      "maxLatencyP95RegressionPct": 20,
+      "maxInvoiceP95RegressionPct": 20,
+      "maxStartupRegressionPct": 50,
+      "maxRssRegressionPct": 20
     },
     "nightly": {
-      "maxThroughputRegressionPct": 40,
-      "maxLatencyP95RegressionPct": 75,
-      "maxInvoiceP95RegressionPct": 75,
-      "maxStartupRegressionPct": 150,
-      "maxRssRegressionPct": 150
+      "maxThroughputRegressionPct": 15,
+      "maxLatencyP95RegressionPct": 25,
+      "maxInvoiceP95RegressionPct": 25,
+      "maxStartupRegressionPct": 50,
+      "maxRssRegressionPct": 25
     }
   }
 }
