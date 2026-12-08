@@ -1,10 +1,12 @@
-# Three-node regtest network for the regression run, applied into the sandbox
-# namespace as the runner ServiceAccount. Every lnd node runs the image under
+# Five-node regtest network for the regression run, applied into the sandbox
+# namespace as the runner ServiceAccount. Three lnd nodes run the image under
 # test, each on a different database: alice on SQLite with native SQL, bob on
 # bbolt, carol on SQLite through kvdb. Channels form the line alice - bob -
 # carol, so the alice-carol generator's payments are forwarded by bob in both
-# directions. A Postgres node (CloudNativePG) is planned but not part of the
-# first version.
+# directions. Alongside them, one Core Lightning node (cln) and one Eclair node
+# (eclair) each share a balanced channel with alice to exercise cross-
+# implementation payments in both directions. A Postgres node (CloudNativePG)
+# is planned but not part of the first version.
 #
 # Placeholders in braces are substituted by run.sh. Tolerations are not
 # allowed in Environment sandboxes by the operator's admission policy.
@@ -25,6 +27,9 @@ metadata:
   namespace: ${SANDBOX_NS}
 spec:
   network: regtest
+  # Eclair requires Bitcoin Core 31 or newer and a transaction index.
+  image: lightninglabs/bitcoin-core:31
+  txIndex: true
   rpcUserFrom:
     name: bitcoind-rpc-creds
     key: rpcuser
@@ -55,7 +60,6 @@ spec:
   image: ${IMAGE}:${IMAGE_TAG}
   storageSize: "2Gi"
   bitcoinBackend:
-    kind: BitcoinNode
     name: bitcoind
   database:
     backend: sqlite
@@ -110,7 +114,6 @@ spec:
   image: ${IMAGE}:${IMAGE_TAG}
   storageSize: "2Gi"
   bitcoinBackend:
-    kind: BitcoinNode
     name: bitcoind
   database:
     backend: bolt
@@ -156,7 +159,6 @@ spec:
   image: ${IMAGE}:${IMAGE_TAG}
   storageSize: "2Gi"
   bitcoinBackend:
-    kind: BitcoinNode
     name: bitcoind
   database:
     backend: sqlite
@@ -192,6 +194,53 @@ spec:
     serviceMonitor:
       labels:
         instance: primary
+---
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: CLNNode
+metadata:
+  name: cln
+  namespace: ${SANDBOX_NS}
+spec:
+  image: elementsproject/lightningd:v26.06.10
+  storageSize: "2Gi"
+  bitcoinBackend:
+    name: bitcoind
+  walletBalancePolicy:
+    minimumBalanceSats: 100000000
+    fundingSource: bitcoind
+    topUpAmountSats: 100000000
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "512Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+---
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: EclairNode
+metadata:
+  name: eclair
+  namespace: ${SANDBOX_NS}
+spec:
+  image: acinq/eclair:v0.14.4
+  storageSize: "2Gi"
+  bitcoinBackend:
+    name: bitcoind
+  walletBalancePolicy:
+    minimumBalanceSats: 100000000
+    fundingSource: bitcoind
+    topUpAmountSats: 100000000
+  resources:
+    requests:
+      cpu: "500m"
+      memory: "768Mi"
+    limits:
+      cpu: "1"
+      memory: "1Gi"
+  # acinq/eclair publishes amd64 images only.
+  nodeSelector:
+    kubernetes.io/arch: amd64
 ---
 apiVersion: layer2.lightning.engineering/v1alpha1
 kind: Channel
@@ -237,11 +286,33 @@ spec:
   capacity: 2000000
   pushAmt: 1000000
 ---
-# Continuous load for the whole soak, two generators: direct payments
-# between alice and bob, and payments between alice and carol that bob
-# forwards. Three workers each, about one payment a second per generator
-# (intervalMs is a per-worker delay between sequential payments, so latency
-# adds to it).
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: Channel
+metadata:
+  name: cln-alice
+  namespace: ${SANDBOX_NS}
+spec:
+  initiator: cln
+  peer: alice
+  capacity: 2000000
+  pushAmt: 1000000
+---
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: Channel
+metadata:
+  name: alice-eclair
+  namespace: ${SANDBOX_NS}
+spec:
+  initiator: alice
+  peer: eclair
+  capacity: 2000000
+  pushAmt: 1000000
+---
+# Continuous load for the whole soak, four generators: direct payments
+# between alice and bob, payments between alice and carol that bob forwards
+# (three workers each), and cross-implementation payments between alice and
+# cln and between alice and eclair (two workers each). intervalMs is a
+# per-worker delay between sequential payments, so latency adds to it.
 apiVersion: layer2.lightning.engineering/v1alpha1
 kind: PaymentGenerator
 metadata:
@@ -275,6 +346,48 @@ spec:
   amountSats: 1000
   intervalMs: 1000
   concurrency: 3
+  mode: continuous
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "500m"
+      memory: "128Mi"
+---
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: PaymentGenerator
+metadata:
+  name: soak-cln
+  namespace: ${SANDBOX_NS}
+spec:
+  nodeA: alice
+  nodeB: cln
+  bidirectional: true
+  amountSats: 1000
+  intervalMs: 1000
+  concurrency: 2
+  mode: continuous
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "500m"
+      memory: "128Mi"
+---
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: PaymentGenerator
+metadata:
+  name: soak-eclair
+  namespace: ${SANDBOX_NS}
+spec:
+  nodeA: alice
+  nodeB: eclair
+  bidirectional: true
+  amountSats: 1000
+  intervalMs: 1000
+  concurrency: 2
   mode: continuous
   resources:
     requests:
