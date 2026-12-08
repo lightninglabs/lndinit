@@ -174,17 +174,18 @@ phase_scenario() {
 		--arg applied_at "$(date -u -d "@$t0" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$t0" +%Y-%m-%dT%H:%M:%SZ)" \
 		--slurpfile btc "$WORKDIR/ready-bitcoind.json" \
 		--slurpfile nodes "$WORKDIR/ready-lndnode.json" \
-		--slurpfile cln "$WORKDIR/ready-clnnode.json" \
-		--slurpfile eclair "$WORKDIR/ready-eclairnode.json" \
 		--slurpfile channels "$WORKDIR/ready-channel.json" \
 		--slurpfile generators "$WORKDIR/ready-generator.json" \
 		'{applied_at: $applied_at,
 		  bitcoind_ready_seconds: ([$btc[0][]] | max),
 		  node_startup_seconds: $nodes[0],
-		  interop_node_startup_seconds: ($cln[0] + $eclair[0]),
 		  channel_open_seconds: $channels[0],
 		  first_payment_seconds: ([$generators[0][]] | max),
 		  soak_running_at: now | todate}' > "$WORKDIR/timings.json"
+	local cln_imgs eclair_imgs
+	cln_imgs=$(ks get "$CLNNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .status.image // null)}] | from_entries' 2>/dev/null) || cln_imgs='{}'
+	eclair_imgs=$(ks get "$ECLAIRNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .status.image // null)}] | from_entries' 2>/dev/null) || eclair_imgs='{}'
+	jq -cn --argjson cln "${cln_imgs:-{}}" --argjson eclair "${eclair_imgs:-{}}" '$cln + $eclair' > "$WORKDIR/peer-images.json"
 	log "scenario healthy: $(jq -c . "$WORKDIR/timings.json")"
 }
 
@@ -486,15 +487,29 @@ phase_gate() {
 	fi
 
 	# Performance signals: benchmark, timings, and the end-of-run scrapes.
-	# Payment and invoice latency come from the soak runner's own histograms
-	# when its image exports them (successful payments, both directions
-	# summed), otherwise from lnd's gRPC handling-time histograms, worst
-	# node. result.json records which, and the baseline comparison only
-	# judges latency against a baseline from the same source.
+	# Headline payment and invoice latency come from the lnd-only soak
+	# runners' histograms when their image exports them (successful
+	# payments, both directions summed), otherwise from lnd's gRPC
+	# handling-time histograms, worst node. Interop pairs (CLN, Eclair) are
+	# measured and gated separately per generator below. result.json records
+	# the source, and the baseline comparison only judges latency against a
+	# baseline from the same source.
+	local lnd_gens
+	lnd_gens=$(jq -r --slurpfile timings "$WORKDIR/timings.json" '
+		($timings[0].node_startup_seconds // {}) as $lnds |
+		(.soak.by_generator // {}) | to_entries[] |
+		.value.nodeA as $a | .value.nodeB as $b |
+		select(($a != null) and ($b != null) and
+		       ($lnds | has($a)) and ($lnds | has($b))) |
+		.key' <<<"$last")
 	local lat_p50=null lat_p95=null inv_p95=null rss=null startup_lndmon=null
 	local lat_source=lnd rm="$WORKDIR/runner-metrics.prom"
-	# One file for all runners; the quantile sums buckets across them.
-	cat "$WORKDIR"/metrics/*-runner.prom > "$rm" 2>/dev/null || : > "$rm"
+	# One file for the lnd-only runners; the quantile sums buckets across them.
+	: > "$rm"
+	local g
+	for g in $lnd_gens; do
+		[[ -s "$WORKDIR/metrics/$g-runner.prom" ]] && cat "$WORKDIR/metrics/$g-runner.prom" >> "$rm"
+	done
 	if [[ -s "$rm" ]] && grep -q '^lightning_payment_runner_payment_duration_seconds_bucket' "$rm"; then
 		lat_source=runner
 		lat_p50=$(prom_hist_quantile 0.5 "$rm" '^lightning_payment_runner_payment_duration_seconds_bucket[{][^}]*result="succeeded"')
@@ -530,8 +545,11 @@ phase_gate() {
 		fi
 	done
 	# Per-generator runner metrics (LND-LND, LND-CLN, LND-Eclair, etc.) so
-	# interop and forwarded payment pairs can be inspected independently.
-	local by_gen='{}' g
+	# interop and forwarded payment pairs can be inspected and gated
+	# independently.
+	local peer_images
+	peer_images=$(cat "$WORKDIR/peer-images.json" 2>/dev/null || echo '{}')
+	local by_gen='{}'
 	for g in $(jq -r '(.soak.by_generator // {}) | keys[]' <<<"$last"); do
 		local gm="$WORKDIR/metrics/$g-runner.prom"
 		local gp50=null gp95=null gab95=null gba95=null gip95=null
@@ -549,6 +567,7 @@ phase_gate() {
 			($last.soak.by_generator[$g] // {}) as $l |
 			($warm.by_generator[$g] // {}) as $w |
 			(($l.total // 0) - ($w.total // 0)) as $att |
+			(($l.succeeded // 0) - ($w.succeeded // 0)) as $ok |
 			(($l.failed // 0) - ($w.failed // 0)) as $fail |
 			$acc + {($g): {
 			  nodeA: ($l.nodeA // null),
@@ -556,6 +575,7 @@ phase_gate() {
 			  phase: ($l.phase // null),
 			  flapping: ($l.flapping // false),
 			  payments_after_warmup: $att,
+			  succeeded_after_warmup: $ok,
 			  failed_after_warmup: $fail,
 			  failure_pct: (if $att > 0 then ($fail * 100 / $att) else null end),
 			  payment_latency_p50_seconds: $p50,
@@ -572,6 +592,7 @@ phase_gate() {
 		--argjson p50 "$lat_p50" --argjson p95 "$lat_p95" --argjson inv "$inv_p95" \
 		--arg lat_source "$lat_source" \
 		--argjson rss "$rss" --argjson startup_lndmon "$startup_lndmon" \
+		--argjson peer_images "$peer_images" \
 		--argjson by_gen "$by_gen" '{
 		  throughput_pps: ($bench.throughput_pps_median // null),
 		  bench_completed: ($bench.completed // 0),
@@ -584,6 +605,7 @@ phase_gate() {
 		  startup_seconds_lndmon: $startup_lndmon,
 		  channel_open_seconds: ([$timings.channel_open_seconds[]] | max),
 		  first_payment_seconds: $timings.first_payment_seconds,
+		  peer_images: $peer_images,
 		  by_generator: $by_gen
 		}')
 
@@ -632,7 +654,11 @@ phase_gate() {
 		    (if $fn.panics != null and $fn.panics > $max_panics
 		       then breach("panics"; $fn.panics; $max_panics; "panic in lnd logs") else empty end),
 		    (if $fn.soak_phase_at_end != "Running"
-		       then breach("soak_phase"; $fn.soak_phase_at_end; "Running"; "soak generator was not Running at the end") else empty end)
+		       then breach("soak_phase"; $fn.soak_phase_at_end; "Running"; "soak generator was not Running at the end") else empty end),
+		    (($performance.by_generator // {}) | to_entries[] |
+		      select(.value.succeeded_after_warmup <= 0) |
+		      breach("generator_no_success:\(.key)"; .value.succeeded_after_warmup; 1;
+		        "generator \(.key) (\(.value.nodeA) <-> \(.value.nodeB)) had no successful payments after warm-up"))
 		  ]
 		) as $functional_breaches |
 		($baseline.performance // {}) as $base |
@@ -640,6 +666,12 @@ phase_gate() {
 		# but not the same thing; a baseline from the other source is
 		# treated as absent, so the metric is recorded, not judged.
 		((($base.latency_source // "lnd") == $performance.latency_source) or ($base | length) == 0) as $same_lat_source |
+		# Interop pairs are only compared against a baseline recorded with the
+		# same peer image(s), so upgrading CLN or Eclair does not fail a run.
+		def peer_images_match($v; $cur_peers; $base_peers):
+		  ([$v.nodeA, $v.nodeB] | map(. as $n | select($n != null and ($cur_peers | has($n))))) as $peers |
+		  ($peers | length) > 0 and
+		  all($peers[]; ($cur_peers[.] != null) and ($cur_peers[.] == ($base_peers[.] // null)));
 		{
 		  throughput_pps: {cur: $performance.throughput_pps, base: $base.throughput_pps, limit: $perf_limits.maxThroughputRegressionPct, lower_is_worse: true},
 		  payment_latency_p95_seconds: {cur: $performance.payment_latency_p95_seconds, base: (if $same_lat_source then $base.payment_latency_p95_seconds else null end), limit: $perf_limits.maxLatencyP95RegressionPct, lower_is_worse: false},
@@ -647,7 +679,23 @@ phase_gate() {
 		  startup_seconds: {cur: $performance.startup_seconds, base: $base.startup_seconds, limit: $perf_limits.maxStartupRegressionPct, lower_is_worse: false},
 		  rss_bytes_max: {cur: $performance.rss_bytes_max, base: $base.rss_bytes_max, limit: $perf_limits.maxRssRegressionPct, lower_is_worse: false}
 		} as $cmp |
-		($cmp | to_entries | map(
+		(($performance.by_generator // {}) | to_entries | map(
+		  .value.nodeA as $a | .value.nodeB as $b |
+		  select(($a != null and (($performance.peer_images // {}) | has($a))) or
+		         ($b != null and (($performance.peer_images // {}) | has($b)))) |
+		  {
+		    key: "payment_latency_p95_seconds:\(.key)",
+		    value: {
+		      cur: .value.payment_latency_p95_seconds,
+		      base: (if $same_lat_source and peer_images_match(.value; ($performance.peer_images // {}); ($base.peer_images // {}))
+		             then ($base.by_generator[.key].payment_latency_p95_seconds // null)
+		             else null end),
+		      limit: $perf_limits.maxLatencyP95RegressionPct,
+		      lower_is_worse: false
+		    }
+		  }
+		) | from_entries) as $interop_cmp |
+		(($cmp + $interop_cmp) | to_entries | map(
 		   .key as $k | .value as $v |
 		   regression($v.cur; $v.base; $v.lower_is_worse) as $pct |
 		   {key: $k, value: {current: $v.cur, baseline: $v.base, change_pct: $pct, limit_pct: $v.limit,
@@ -782,7 +830,16 @@ phase_baseline() {
 	tmp=$(mktemp "$baseline.XXXXXX")
 	jq '{_comment: input_filename | "Performance baseline recorded by run.sh baseline from a green run; review in a PR.",
 	     image_tag: .image_tag, recorded_at: .finished_at,
-	     performance: (.performance | {throughput_pps, payment_latency_p95_seconds, invoice_latency_p95_seconds, latency_source, startup_seconds, rss_bytes_max})}' "$r" > "$tmp" ||
+	     performance: (.performance | {
+	       throughput_pps,
+	       payment_latency_p95_seconds,
+	       invoice_latency_p95_seconds,
+	       latency_source,
+	       startup_seconds,
+	       rss_bytes_max,
+	       peer_images: (.peer_images // {}),
+	       by_generator: ((.by_generator // {}) | with_entries(.value = {payment_latency_p95_seconds: .value.payment_latency_p95_seconds}))
+	     })}' "$r" > "$tmp" ||
 		{ rm -f "$tmp"; die "could not read $r"; }
 	mv "$tmp" "$baseline"
 	jq . "$baseline"

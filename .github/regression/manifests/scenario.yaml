@@ -201,6 +201,7 @@ metadata:
   name: cln
   namespace: ${SANDBOX_NS}
 spec:
+  image: elementsproject/lightningd:v26.06.10
   storageSize: "2Gi"
   bitcoinBackend:
     name: bitcoind
@@ -222,6 +223,7 @@ metadata:
   name: eclair
   namespace: ${SANDBOX_NS}
 spec:
+  image: acinq/eclair:v0.14.4
   storageSize: "2Gi"
   bitcoinBackend:
     name: bitcoind
@@ -306,11 +308,11 @@ spec:
   capacity: 2000000
   pushAmt: 1000000
 ---
-# Continuous load for the whole soak, two generators: direct payments
-# between alice and bob, and payments between alice and carol that bob
-# forwards. Three workers each, about one payment a second per generator
-# (intervalMs is a per-worker delay between sequential payments, so latency
-# adds to it).
+# Continuous load for the whole soak, four generators: direct payments
+# between alice and bob, payments between alice and carol that bob forwards
+# (three workers each), and cross-implementation payments between alice and
+# cln and between alice and eclair (two workers each). intervalMs is a
+# per-worker delay between sequential payments, so latency adds to it.
 apiVersion: layer2.lightning.engineering/v1alpha1
 kind: PaymentGenerator
 metadata:
