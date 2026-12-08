@@ -4,9 +4,10 @@ Every lnd-based `lightninglabs/lndinit` image that `docker.yml` publishes,
 release tags and the nightly build alike, is run through this test by the
 `regression` job before the workflow goes green. The job creates a sandbox
 namespace on the staging EKS cluster through lightning-operator's
-`Environment` CRD, deploys a three-node regtest network running the
-published image, measures throughput, soaks it under continuous payment load
-for an hour, judges the run, and deletes the sandbox. Everything lives in this
+`Environment` CRD, deploys a five-node regtest network (three lnd nodes plus
+Core Lightning and Eclair) running the published image, measures throughput,
+soaks it under continuous payment load for an hour, judges the run, and
+deletes the sandbox. Everything lives in this
 directory; the workflow in `.github/workflows/regression.yml` only sequences
 the phases of `run.sh`.
 
@@ -15,7 +16,7 @@ the phases of `run.sh`.
 | Phase | What happens | Time |
 |---|---|---|
 | `setup` | apply an `Environment` in the `lnd-regression` namespace, wait for `Ready`, mint a token for the runner ServiceAccount the Environment bound inside the sandbox, wait for the runner's sandbox permissions | 1 min |
-| `scenario` | apply `manifests/scenario.yaml`: regtest `BitcoinNode` mining every 30s, `LNDNode` alice (SQLite, native SQL), bob (bbolt) and carol (SQLite via kvdb) on the image under test, balanced channels alice - bob - carol, and two continuous `PaymentGenerator`s (3 workers each, about 1 payment/s): alice and bob directly, alice and carol forwarded through bob. Wait until every node is Running and synced, every channel Open and both generators have settled a payment; record startup and channel open times | 5 to 15 min |
+| `scenario` | apply `manifests/scenario.yaml`: regtest `BitcoinNode` (Bitcoin Core 31 with `txIndex: true`) mining every 30s, `LNDNode` alice (SQLite, native SQL), bob (bbolt) and carol (SQLite via kvdb) on the image under test, `CLNNode` cln and `EclairNode` eclair, balanced channels alice - bob - carol plus cln - alice and alice - eclair, and four continuous `PaymentGenerator`s: alice/bob directly, alice/carol forwarded through bob, alice/cln, and alice/eclair. Wait until every node is Running and synced, every channel Open and all generators have settled a payment; record startup and channel open times | 5 to 25 min |
 | `bench` | after a 5 minute warm-up, run a batch `PaymentGenerator` that sends 1500 payments with no delay at concurrency 4, three times; the median payments/s is the throughput number | 5 to 10 min |
 | `soak` | continuous load for 60 minutes with a status snapshot every minute; at the end scrape lnd's own exporter and lndmon from each node pod and the soak runner's own metrics from its pod, all through the apiserver proxy, and scan logs for panics | 60 min |
 | `gate` | compute the functional and performance signals, compare with `thresholds.json` and `baseline.json`, write `result.json`, fail the job on any breach | 1 min |
@@ -49,7 +50,10 @@ with an Inactive channel are counted and reported but do not fail the run.
 `result.json` records where the two latency numbers came from
 (`performance.latency_source`, `runner` or `lnd`); they are only judged
 against a baseline recorded from the same source, so a runner image bump
-cannot fail a run on its own.
+cannot fail a run on its own. When runner metrics are available,
+`performance.by_generator` and the job summary also break down post-warm-up
+payment counts, failure rates, and directional p95 latencies per generator
+(`soak`, `soak-forward`, `soak-cln`, `soak-eclair`).
 
 Each metric is compared with `baseline.json`. A metric more than the
 configured percentage worse than baseline is a breach. A metric with no
@@ -108,17 +112,17 @@ kubectl -n lnd-regression delete environment run-<id>-<attempt>
 
 Set up once on the cluster, outside this repository.
 
-1. **lightning-operator** at a version that ships the `Environment` CRD
-   (v0.2.1 or later).
+1. **lightning-operator** at a version that ships the `Environment`,
+   `CLNNode`, and `EclairNode` CRDs (v0.3.0 or later).
 2. **Home namespace** `lnd-regression` with the ServiceAccount
    `lnd-regression-runner`, which each Environment binds inside its sandbox,
    and a `ResourceQuota` capping how many Environments exist at once.
 3. **Roles.** The Environment binds the operator's own per-CRD admin roles
-   for BitcoinNode, LNDNode, Channel and PaymentGenerator to the runner
-   (`ENVIRONMENT_ROLES` in `run.sh`; the operator can only bind roles it
-   ships). The scenario also creates the bitcoind RPC `Secret`, and the gate
-   reads `pods`, `pods/log` and `pods/proxy`. Those come from a ClusterRole
-   bound to the runner in every namespace labelled
+   for BitcoinNode, LNDNode, CLNNode, EclairNode, Channel and PaymentGenerator
+   to the runner (`ENVIRONMENT_ROLES` in `run.sh`; the operator can only bind
+   roles it ships). The scenario also creates the bitcoind RPC `Secret`, and
+   the gate reads `pods`, `pods/log` and `pods/proxy`. Those come from a
+   ClusterRole bound to the runner in every namespace labelled
    `config.lightning.engineering/environment-namespace=lnd-regression`,
    which the operator puts on each sandbox it creates from the home
    namespace. `setup` waits for that binding before the scenario is applied
@@ -136,7 +140,8 @@ Set up once on the cluster, outside this repository.
    sandbox it acts as the runner ServiceAccount through a four-hour token.
 5. **Nodes.** Sandbox pods cannot carry tolerations (operator admission
    policy), so they need untainted nodes; staging's general node groups
-   are.
+   are. `EclairNode` requires at least one `linux/amd64` node because
+   `acinq/eclair` publishes `amd64` images only.
 6. **Sweeper.** A CronJob in the home namespace that deletes any Environment
    there older than three hours, for runs whose GitHub runner was lost
    before its own teardown step ran. The namespace is dedicated to these

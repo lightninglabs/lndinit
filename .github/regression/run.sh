@@ -33,7 +33,7 @@ phase=${1:-}
 # operator's own per-CRD admin roles for what the scenario creates (the
 # operator can only bind roles it ships). The bitcoind Secret and the pod
 # reads the runner also needs are bound outside the Environment; see README.md.
-: "${ENVIRONMENT_ROLES:=lightning-operator-layer1-bitcoinnode-admin-role,lightning-operator-layer2-lndnode-admin-role,lightning-operator-layer2-channel-admin-role,lightning-operator-layer2-paymentgenerator-admin-role}"
+: "${ENVIRONMENT_ROLES:=lightning-operator-layer1-bitcoinnode-admin-role,lightning-operator-layer2-lndnode-admin-role,lightning-operator-layer2-clnnode-admin-role,lightning-operator-layer2-eclairnode-admin-role,lightning-operator-layer2-channel-admin-role,lightning-operator-layer2-paymentgenerator-admin-role}"
 : "${RUN_URL:=}"
 : "${WORKDIR:=$PWD/.regression-run}"
 : "${CI_KUBECONFIG:=${KUBECONFIG:-$HOME/.kube/config}}"
@@ -44,6 +44,8 @@ baseline="$here/baseline.json"
 ENVIRONMENTS=environments.config.lightning.engineering
 BITCOINNODES=bitcoinnodes.layer1.lightning.engineering
 LNDNODES=lndnodes.layer2.lightning.engineering
+CLNNODES=clnnodes.layer2.lightning.engineering
+ECLAIRNODES=eclairnodes.layer2.lightning.engineering
 CHANNELS=channels.layer2.lightning.engineering
 PAYMENTGENERATORS=paymentgenerators.layer2.lightning.engineering
 mkdir -p "$WORKDIR/rendered" "$WORKDIR/metrics"
@@ -163,6 +165,8 @@ phase_scenario() {
 	rm -f "$WORKDIR"/ready-*.json
 	wait_all "$BITCOINNODES" '.status.ready == true' bitcoind ready
 	wait_all "$LNDNODES" '.status.phase == "Running" and .status.syncedToChain == true' lndnode "Running and synced"
+	wait_all "$CLNNODES" '.status.phase == "Running" and .status.syncedToChain == true' clnnode "Running and synced"
+	wait_all "$ECLAIRNODES" '.status.phase == "Running" and .status.syncedToChain == true' eclairnode "Running and synced"
 	wait_all "$CHANNELS" '.status.phase == "Open"' channel Open
 	wait_all "$PAYMENTGENERATORS" '.spec.mode != "continuous" or .status.phase == "Running"' generator Running
 
@@ -170,11 +174,14 @@ phase_scenario() {
 		--arg applied_at "$(date -u -d "@$t0" +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || date -u -r "$t0" +%Y-%m-%dT%H:%M:%SZ)" \
 		--slurpfile btc "$WORKDIR/ready-bitcoind.json" \
 		--slurpfile nodes "$WORKDIR/ready-lndnode.json" \
+		--slurpfile cln "$WORKDIR/ready-clnnode.json" \
+		--slurpfile eclair "$WORKDIR/ready-eclairnode.json" \
 		--slurpfile channels "$WORKDIR/ready-channel.json" \
 		--slurpfile generators "$WORKDIR/ready-generator.json" \
 		'{applied_at: $applied_at,
 		  bitcoind_ready_seconds: ([$btc[0][]] | max),
 		  node_startup_seconds: $nodes[0],
+		  interop_node_startup_seconds: ($cln[0] + $eclair[0]),
 		  channel_open_seconds: $channels[0],
 		  first_payment_seconds: ([$generators[0][]] | max),
 		  soak_running_at: now | todate}' > "$WORKDIR/timings.json"
@@ -224,7 +231,19 @@ snapshot_soak() {
 		  flapping: any(.[]; .status.flapping == true),
 		  consecutiveFailures: ([.[] | .status.consecutiveFailures // 0] | max),
 		  succeeding: all(.[]; .status.succeeding == true),
-		  lastError: ([.[] | .status.lastError // empty] | last)} end' 2>/dev/null) || true
+		  lastError: ([.[] | .status.lastError // empty] | last),
+		  by_generator: (map({
+		    key: .metadata.name,
+		    value: {
+		      nodeA: .spec.nodeA,
+		      nodeB: .spec.nodeB,
+		      phase: (.status.phase // "unknown"),
+		      total: (.status.totalPayments // 0),
+		      succeeded: (.status.succeededPayments // 0),
+		      failed: (.status.failedPayments // 0),
+		      flapping: (.status.flapping // false)
+		    }
+		  }) | from_entries)} end' 2>/dev/null) || true
 	echo "${out:-null}"
 }
 
@@ -316,7 +335,13 @@ snapshot() {
 			node: .metadata.labels.node,
 			restarts: ([.status.containerStatuses[]?.restartCount] | add // 0)}]' 2>/dev/null) || pods=null
 	fi
-	nodes=$(ks get "$LNDNODES" -o json 2>/dev/null | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase, synced: (.status.syncedToChain // false), channels: (.status.channels // 0)}]' 2>/dev/null) || nodes=null
+	local lnd_n cln_n eclair_n
+	lnd_n=$(ks get "$LNDNODES" -o json 2>/dev/null | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase, synced: (.status.syncedToChain // false), channels: (.status.channels // 0)}]' 2>/dev/null) || lnd_n=""
+	cln_n=$(ks get "$CLNNODES" -o json 2>/dev/null | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase, synced: (.status.syncedToChain // false)}]' 2>/dev/null) || cln_n="[]"
+	eclair_n=$(ks get "$ECLAIRNODES" -o json 2>/dev/null | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase, synced: (.status.syncedToChain // false)}]' 2>/dev/null) || eclair_n="[]"
+	if [[ -n "$lnd_n" ]]; then
+		nodes=$(jq -cn --argjson a "$lnd_n" --argjson b "${cln_n:-[]}" --argjson c "${eclair_n:-[]}" '$a + $b + $c')
+	fi
 	channels=$(ks get "$CHANNELS" -o json 2>/dev/null | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase}]' 2>/dev/null) || channels=null
 	jq -cn --arg ts "$(iso_now)" \
 		--argjson nodes "${nodes:-null}" \
@@ -504,13 +529,50 @@ phase_gate() {
 				'[$a, (if $u == null or $s == null then null else ($u + $s) / 1000 end)] | map(select(. != null)) | max')
 		fi
 	done
+	# Per-generator runner metrics (LND-LND, LND-CLN, LND-Eclair, etc.) so
+	# interop and forwarded payment pairs can be inspected independently.
+	local by_gen='{}' g
+	for g in $(jq -r '(.soak.by_generator // {}) | keys[]' <<<"$last"); do
+		local gm="$WORKDIR/metrics/$g-runner.prom"
+		local gp50=null gp95=null gab95=null gba95=null gip95=null
+		if [[ -s "$gm" ]] && grep -q '^lightning_payment_runner_payment_duration_seconds_bucket' "$gm"; then
+			gp50=$(prom_hist_quantile 0.5 "$gm" '^lightning_payment_runner_payment_duration_seconds_bucket[{][^}]*result="succeeded"')
+			gp95=$(prom_hist_quantile 0.95 "$gm" '^lightning_payment_runner_payment_duration_seconds_bucket[{][^}]*result="succeeded"')
+			gab95=$(prom_hist_quantile 0.95 "$gm" '^lightning_payment_runner_payment_duration_seconds_bucket[{][^}]*direction="a_to_b"[^}]*result="succeeded"')
+			gba95=$(prom_hist_quantile 0.95 "$gm" '^lightning_payment_runner_payment_duration_seconds_bucket[{][^}]*direction="b_to_a"[^}]*result="succeeded"')
+			gip95=$(prom_hist_quantile 0.95 "$gm" '^lightning_payment_runner_invoice_duration_seconds_bucket[{]')
+		fi
+		by_gen=$(jq -cn --argjson acc "$by_gen" --arg g "$g" \
+			--argjson warm "$warm" --argjson last "$last" \
+			--argjson p50 "$gp50" --argjson p95 "$gp95" \
+			--argjson ab95 "$gab95" --argjson ba95 "$gba95" --argjson ip95 "$gip95" '
+			($last.soak.by_generator[$g] // {}) as $l |
+			($warm.by_generator[$g] // {}) as $w |
+			(($l.total // 0) - ($w.total // 0)) as $att |
+			(($l.failed // 0) - ($w.failed // 0)) as $fail |
+			$acc + {($g): {
+			  nodeA: ($l.nodeA // null),
+			  nodeB: ($l.nodeB // null),
+			  phase: ($l.phase // null),
+			  flapping: ($l.flapping // false),
+			  payments_after_warmup: $att,
+			  failed_after_warmup: $fail,
+			  failure_pct: (if $att > 0 then ($fail * 100 / $att) else null end),
+			  payment_latency_p50_seconds: $p50,
+			  payment_latency_p95_seconds: $p95,
+			  payment_latency_a_to_b_p95_seconds: $ab95,
+			  payment_latency_b_to_a_p95_seconds: $ba95,
+			  invoice_latency_p95_seconds: $ip95
+			}}')
+	done
 	local performance
 	performance=$(jq -n \
 		--argjson bench "$(cat "$WORKDIR/bench.json" 2>/dev/null || echo null)" \
 		--argjson timings "$(cat "$WORKDIR/timings.json")" \
 		--argjson p50 "$lat_p50" --argjson p95 "$lat_p95" --argjson inv "$inv_p95" \
 		--arg lat_source "$lat_source" \
-		--argjson rss "$rss" --argjson startup_lndmon "$startup_lndmon" '{
+		--argjson rss "$rss" --argjson startup_lndmon "$startup_lndmon" \
+		--argjson by_gen "$by_gen" '{
 		  throughput_pps: ($bench.throughput_pps_median // null),
 		  bench_completed: ($bench.completed // 0),
 		  payment_latency_p50_seconds: $p50,
@@ -521,7 +583,8 @@ phase_gate() {
 		  startup_seconds: ([$timings.node_startup_seconds[]] | max),
 		  startup_seconds_lndmon: $startup_lndmon,
 		  channel_open_seconds: ([$timings.channel_open_seconds[]] | max),
-		  first_payment_seconds: $timings.first_payment_seconds
+		  first_payment_seconds: $timings.first_payment_seconds,
+		  by_generator: $by_gen
 		}')
 
 	# Compare against thresholds and the baseline.
@@ -692,6 +755,15 @@ phase_summary() {
 		jq -r '.performance_vs_baseline | to_entries[] |
 			"| \(.key) | \(.value.current // "n/a") | \(.value.baseline // "n/a") | \(if .value.change_pct == null then "n/a" else "\(.value.change_pct * 10 | round / 10)%" end) | \(.value.limit_pct)% | \(.value.verdict) |"' "$r"
 		echo
+		if [[ "$(jq '(.performance.by_generator // {}) | length' "$r")" != 0 ]]; then
+			echo "### Payments by generator"
+			echo
+			echo "| Generator | Pair | Payments | Failed | Failure % | Payment p50 (s) | Payment p95 (s) | A→B p95 (s) | B→A p95 (s) | Invoice p95 (s) |"
+			echo "|---|---|---|---|---|---|---|---|---|---|"
+			jq -r '.performance.by_generator | to_entries[] |
+				"| \(.key) | \(.value.nodeA) ↔ \(.value.nodeB) | \(.value.payments_after_warmup) | \(.value.failed_after_warmup) | \(if .value.failure_pct == null then "n/a" else "\(.value.failure_pct * 100 | round / 100)%" end) | \(.value.payment_latency_p50_seconds // "n/a") | \(.value.payment_latency_p95_seconds // "n/a") | \(.value.payment_latency_a_to_b_p95_seconds // "n/a") | \(.value.payment_latency_b_to_a_p95_seconds // "n/a") | \(.value.invoice_latency_p95_seconds // "n/a") |"' "$r"
+			echo
+		fi
 		echo "<details><summary>result.json</summary>"
 		echo
 		echo '```json'
