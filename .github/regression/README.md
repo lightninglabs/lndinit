@@ -16,10 +16,11 @@ the phases of `run.sh`.
 | Phase | What happens | Time |
 |---|---|---|
 | `setup` | apply an `Environment` in the `lnd-regression` namespace, wait for `Ready`, mint a token for the runner ServiceAccount the Environment bound inside the sandbox, wait for the runner's sandbox permissions | 1 min |
-| `scenario` | apply `manifests/scenario.yaml`: regtest `BitcoinNode` (Bitcoin Core 31 with `txIndex: true`) mining every 30s, `LNDNode` alice (SQLite, native SQL), bob (bbolt) and carol (SQLite via kvdb) on the image under test, `CLNNode` cln and `EclairNode` eclair, balanced channels alice - bob - carol plus cln - alice and alice - eclair, and four continuous `PaymentGenerator`s: alice/bob directly, alice/carol forwarded through bob, alice/cln, and alice/eclair. Wait until every node is Running and synced, every channel Open and all generators have settled a payment; record startup and channel open times | 5 to 25 min |
+| `scenario` | apply `manifests/scenario.yaml`: regtest `BitcoinNode` (Bitcoin Core 31 with `txIndex: true`) mining every 30s, `LNDNode` alice (SQLite, native SQL), bob (bbolt) and carol (SQLite via kvdb) on the image under test, `CLNNode` cln and `EclairNode` eclair, balanced channels alice - bob - carol plus cln - alice and alice - eclair, and five continuous `PaymentGenerator`s: alice/bob directly, alice/carol forwarded through bob, alice/cln, alice/eclair, and cln/eclair forwarded through alice. Wait until every node is Running and synced, every channel Open and all generators have settled a payment; record startup and channel open times | 5 to 25 min |
 | `bench` | after a 5 minute warm-up, run a batch `PaymentGenerator` that sends 1500 payments with no delay at concurrency 4, three times; the median payments/s is the throughput number | 5 to 10 min |
 | `soak` | continuous load for 60 minutes with a status snapshot every minute; at the end scrape lnd's own exporter and lndmon from each node pod and the soak runner's own metrics from its pod, all through the apiserver proxy, and scan logs for panics | 60 min |
-| `gate` | compute the functional and performance signals, compare with `thresholds.json` and `baseline.json`, write `result.json`, fail the job on any breach | 1 min |
+| `lifecycle` | post-soak lifecycle checks (after soak scrapes so metrics stay untouched): delete `bob`'s lnd pod (when the sandbox role allows `delete pods`) and verify wallet unlock, chain resync, channel reactivation and resumed forwarding; then request cooperative close (`desiredState: Closed`) on `carol-bob`, `cln-alice` and `alice-eclair` under live load and verify all reach `Co-op Closed` | 2 to 5 min |
+| `gate` | compute the functional, lifecycle and performance signals, compare with `thresholds.json` and `baseline.json`, write `result.json`, fail the job on any breach | 1 min |
 | `teardown` | delete the `Environment`, which deletes the sandbox namespace and everything in it; runs on success, failure and cancellation | 1 to 5 min |
 
 Thresholds and load settings live in `thresholds.json`; the job summary and
@@ -45,7 +46,7 @@ with an Inactive channel are counted and reported but do not fail the run.
 | `throughput_pps` | median of the benchmark runs, payments per second, timed by the runner container's own lifetime (started to finished) so pod scheduling and image pull do not count; the soak generators keep running meanwhile, so this is a lower bound |
 | `payment_latency_p95_seconds` | the lnd-only soak runners' `lightning_payment_runner_payment_duration_seconds` (`soak` and `soak-forward`), successful payments in both directions, when their image exports metrics (the lightning-operator v0.2.1 runner or later); otherwise lnd's exporter, `grpc_server_handling_seconds` for `SendPaymentV2` (all outcomes; the histogram has no status label), worst node |
 | `invoice_latency_p95_seconds` | the lnd-only runners' `lightning_payment_runner_invoice_duration_seconds` (`AddInvoice` as the client sees it); otherwise lnd's histogram for `AddInvoice` (the receiver's database write path), worst node |
-| `payment_latency_p95_seconds:<gen>` | per-generator runner `lightning_payment_runner_payment_duration_seconds` p95 for each interop pair (`soak-cln`, `soak-eclair`); judged against the baseline only when both `latency_source` and the peer image(s) in `performance.peer_images` match |
+| `payment_latency_p95_seconds:<gen>` | per-generator runner `lightning_payment_runner_payment_duration_seconds` p95 for each interop pair (`soak-cln`, `soak-eclair`, `soak-interop-forward`); judged against the baseline only when both `latency_source` and the peer image(s) in `performance.peer_images` match |
 | `startup_seconds` | apply to Running and synced, worst node; `startup_seconds_lndmon` is lndmon's unlock plus start time |
 | `rss_bytes_max` | `process_resident_memory_bytes` at the end of the soak, worst node |
 
@@ -54,9 +55,9 @@ with an Inactive channel are counted and reported but do not fail the run.
 against a baseline recorded from the same source, so a runner image bump
 cannot fail a run on its own. `performance.by_generator` and the job summary
 also break down post-warm-up payment counts and failure rates per generator
-(`soak`, `soak-forward`, `soak-cln`, `soak-eclair`) from `PaymentGenerator`
-status, and include directional p95 latencies when runner metrics are
-available.
+(`soak`, `soak-forward`, `soak-cln`, `soak-eclair`, `soak-interop-forward`)
+from `PaymentGenerator` status, and include directional p95 latencies when
+runner metrics are available.
 
 Each metric is compared with `baseline.json`. A metric more than the
 configured percentage worse than baseline is a breach. A metric with no

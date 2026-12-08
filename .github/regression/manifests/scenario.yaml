@@ -308,11 +308,12 @@ spec:
   capacity: 2000000
   pushAmt: 1000000
 ---
-# Continuous load for the whole soak, four generators: direct payments
+# Continuous load for the whole soak, five generators: direct payments
 # between alice and bob, payments between alice and carol that bob forwards
-# (three workers each), and cross-implementation payments between alice and
-# cln and between alice and eclair (two workers each). intervalMs is a
-# per-worker delay between sequential payments, so latency adds to it.
+# (three workers each), cross-implementation payments between alice and cln
+# and between alice and eclair, and interop payments between cln and eclair
+# forwarded through alice (two workers each). intervalMs is a per-worker
+# delay between sequential payments, so latency adds to it.
 apiVersion: layer2.lightning.engineering/v1alpha1
 kind: PaymentGenerator
 metadata:
@@ -386,6 +387,28 @@ spec:
   nodeB: eclair
   bidirectional: true
   amountSats: 1000
+  intervalMs: 1000
+  concurrency: 2
+  mode: continuous
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "500m"
+      memory: "128Mi"
+---
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: PaymentGenerator
+metadata:
+  name: soak-interop-forward
+  namespace: ${SANDBOX_NS}
+spec:
+  nodeA: cln
+  nodeB: eclair
+  bidirectional: true
+  amountSats: 1000
+  feeLimit: 100
   intervalMs: 1000
   concurrency: 2
   mode: continuous
