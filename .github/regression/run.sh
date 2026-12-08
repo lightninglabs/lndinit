@@ -8,6 +8,7 @@
 #   scenario  apply the network manifest and wait until it is healthy
 #   bench     throughput benchmark, repeated, median kept
 #   soak      continuous load for SOAK_MINUTES with a snapshot every minute
+#   lifecycle post-soak node restart & cooperative channel close checks
 #   gate      judge the run, write result.json, exit 1 on a failure
 #   teardown  delete the Environment (always run, also on failure)
 #   summary   render result.json into the GitHub job summary
@@ -23,7 +24,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 
 phase=${1:-}
-[[ -n "$phase" ]] || die "usage: run.sh <cluster|setup|scenario|bench|soak|gate|teardown|summary|all|baseline <result.json>>"
+[[ -n "$phase" ]] || die "usage: run.sh <cluster|setup|scenario|bench|soak|lifecycle|gate|teardown|summary|all|baseline <result.json>>"
 
 : "${IMAGE:=lightninglabs/lndinit}"
 : "${KIND:=release}"
@@ -426,6 +427,114 @@ phase_soak() {
 	fi
 }
 
+# -------------------------------------------------------------- lifecycle
+# Post-soak lifecycle checks: run after soak snapshots and scrapes so intentional
+# pod deletion and cooperative closes never taint soak metrics.
+phase_lifecycle() {
+	: "${SANDBOX_NS:?run setup first}"
+	local restart_json='{"status":"skipped","node":"bob","seconds":null,"detail":"sandbox role lacks delete pods"}'
+	if can_i list pods && can_i delete pods; then
+		local node="bob" gen="soak-forward"
+		local old_pod before_ok t0 ok=true detail=""
+		old_pod=$(ks get pods -l "app=lnd,node=$node" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+		before_ok=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
+		before_ok=${before_ok:-0}
+		if [[ -z "$old_pod" ]]; then
+			ok=false; detail="no lnd pod found for $node"
+		else
+			t0=$(now_s)
+			log "lifecycle: deleting pod $old_pod ($node) to test restart and channel reactivation"
+			ks delete pod "$old_pod" --wait=false >/dev/null || { ok=false; detail="failed to delete pod $old_pod"; }
+			if [[ "$ok" == true ]]; then
+				new_pod_ready() {
+					local np ready
+					np=$(ks get pods -l "app=lnd,node=$node" -o jsonpath="{.items[?(@.metadata.name!=\"$old_pod\")].metadata.name}" 2>/dev/null | awk '{print $1}')
+					[[ -n "$np" ]] || return 1
+					ready=$(ks get pod "$np" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+					[[ "$ready" == True ]]
+				}
+				try_wait_for 300 "replacement pod for $node Ready" new_pod_ready || { ok=false; detail="replacement pod for $node did not become Ready"; }
+			fi
+			if [[ "$ok" == true ]]; then
+				node_synced() {
+					[[ "$(jget "$LNDNODES/$node" '{.status.phase}')" == Running && "$(jget "$LNDNODES/$node" '{.status.syncedToChain}')" == true ]]
+				}
+				try_wait_for 300 "$node Running and synced after restart" node_synced || { ok=false; detail="$node did not resync after restart"; }
+			fi
+			if [[ "$ok" == true ]]; then
+				local ch
+				for ch in alice-bob bob-alice bob-carol carol-bob; do
+					ch_open() { [[ "$(jget "$CHANNELS/$ch" '{.status.phase}')" == Open ]]; }
+					if ! try_wait_for 300 "channel/$ch Open after $node restart" ch_open; then
+						ok=false; detail="channel/$ch did not return to Open after $node restart"; break
+					fi
+				done
+			fi
+			if [[ "$ok" == true ]]; then
+				local target_ok=$(( before_ok + 10 ))
+				resumed() {
+					local cur
+					cur=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
+					(( ${cur:-0} >= target_ok ))
+				}
+				try_wait_for 300 "$gen to settle 10+ payments after $node restart" resumed || { ok=false; detail="$gen did not resume payments after $node restart"; }
+			fi
+			local secs=$(( $(now_s) - t0 ))
+			if [[ "$ok" == true ]]; then
+				local after_ok
+				after_ok=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
+				detail="restarted $node, channels reactivated, $gen resumed ($before_ok -> ${after_ok:-0})"
+				log "lifecycle: pod restart passed in ${secs}s ($detail)"
+				restart_json=$(jq -cn --arg node "$node" --argjson secs "$secs" --arg detail "$detail" \
+					'{status: "pass", node: $node, seconds: $secs, detail: $detail}')
+			else
+				log "lifecycle: pod restart FAILED after ${secs}s: $detail"
+				restart_json=$(jq -cn --arg node "$node" --argjson secs "$secs" --arg detail "$detail" \
+					'{status: "fail", node: $node, seconds: $secs, detail: $detail}')
+			fi
+		fi
+	else
+		log "lifecycle: pod restart skipped (sandbox role lacks delete pods)"
+	fi
+
+	# Cooperative channel close under live soak load across LND-LND, CLN-LND and LND-Eclair.
+	local close_channels=(carol-bob cln-alice alice-eclair)
+	local close_results='{}' close_ok=true t_close ch
+	t_close=$(now_s)
+	log "lifecycle: requesting cooperative close for ${close_channels[*]}"
+	for ch in "${close_channels[@]}"; do
+		if ! ks patch "$CHANNELS/$ch" --type=merge -p '{"spec":{"desiredState":"Closed"}}' >/dev/null 2>&1; then
+			close_ok=false
+			close_results=$(jq -cn --argjson acc "$close_results" --arg ch "$ch" \
+				'$acc + {($ch): {phase: "patch-failed", seconds: null, ok: false}}')
+		fi
+	done
+	for ch in "${close_channels[@]}"; do
+		[[ "$(jq -r --arg ch "$ch" '.[$ch].phase // ""' <<<"$close_results")" == "patch-failed" ]] && continue
+		ch_closed() {
+			local p
+			p=$(jget "$CHANNELS/$ch" '{.status.phase}')
+			[[ "$p" == "Co-op Closed" || "$p" == "Closed" ]]
+		}
+		local ok_ch=true
+		try_wait_for 600 "channel/$ch Co-op Closed" ch_closed || { ok_ch=false; close_ok=false; }
+		local final_phase secs
+		final_phase=$(jget "$CHANNELS/$ch" '{.status.phase}')
+		secs=$(( $(now_s) - t_close ))
+		log "lifecycle: channel/$ch -> ${final_phase:-unknown} in ${secs}s (ok=$ok_ch)"
+		close_results=$(jq -cn --argjson acc "$close_results" --arg ch "$ch" \
+			--arg phase "${final_phase:-unknown}" --argjson secs "$secs" --argjson ok "$ok_ch" \
+			'$acc + {($ch): {phase: $phase, seconds: $secs, ok: $ok}}')
+	done
+	local close_status="pass"
+	[[ "$close_ok" == true ]] || close_status="fail"
+
+	jq -n --argjson restart "$restart_json" --arg close_status "$close_status" --argjson channels "$close_results" \
+		'{pod_restart: $restart, coop_close: {status: $close_status, channels: $channels}}' \
+		> "$WORKDIR/lifecycle.json"
+	log "lifecycle summary: $(jq -c . "$WORKDIR/lifecycle.json")"
+}
+
 # ------------------------------------------------------------------- gate
 phase_gate() {
 	: "${SANDBOX_NS:?run setup first}"
@@ -625,6 +734,7 @@ phase_gate() {
 		--arg sandbox "$SANDBOX_NS" --arg run_url "$RUN_URL" \
 		--arg started "$(jq -r .applied_at "$WORKDIR/timings.json")" --arg finished "$(iso_now)" \
 		--argjson functional "$functional" --argjson performance "$performance" \
+		--argjson lifecycle "$(cat "$WORKDIR/lifecycle.json" 2>/dev/null || echo null)" \
 		--argjson panics "$panics" \
 		--argjson limits "$(jq -c '{functional, warmupMinutes, soakMinutes, bench}' "$f")" \
 		--argjson perf_limits "$perf_limits" \
@@ -660,7 +770,11 @@ phase_gate() {
 		    (($performance.by_generator // {}) | to_entries[] |
 		      select(.value.succeeded_after_warmup <= 0) |
 		      breach("generator_no_success:\(.key)"; .value.succeeded_after_warmup; 1;
-		        "generator \(.key) (\(.value.nodeA) <-> \(.value.nodeB)) had no successful payments after warm-up"))
+		        "generator \(.key) (\(.value.nodeA) <-> \(.value.nodeB)) had no successful payments after warm-up")),
+		    (if $lifecycle != null and $lifecycle.pod_restart.status == "fail"
+		       then breach("lifecycle:pod_restart"; "fail"; "pass"; ($lifecycle.pod_restart.detail // "lnd pod restart failed")) else empty end),
+		    (if $lifecycle != null and $lifecycle.coop_close.status == "fail"
+		       then breach("lifecycle:coop_close"; ($lifecycle.coop_close.channels | to_entries | map(select(.value.ok | not) | "\(.key)=\(.value.phase)") | join(", ")); "Co-op Closed"; "one or more channels failed cooperative close") else empty end)
 		  ]
 		) as $functional_breaches |
 		($baseline.performance // {}) as $base |
@@ -707,7 +821,8 @@ phase_gate() {
 		   breach("performance:\(.key)"; .value.current; .value.baseline; "\(.value.change_pct | . * 10 | round / 10)% worse than baseline, limit \(.value.limit_pct)%"))) as $perf_breaches |
 		($perf_cmp | to_entries | map(select(.value.verdict == "missing") | {check: "performance:\(.key)", reason: "no measurement"})
 		 + (if $fn.pod_restarts == null then [{check: "pod_restarts", reason: "sandbox role lacks pods"}] else [] end)
-		 + (if $fn.panics == null then [{check: "panics", reason: "sandbox role lacks pods/log"}] else [] end)) as $skipped |
+		 + (if $fn.panics == null then [{check: "panics", reason: "sandbox role lacks pods/log"}] else [] end)
+		 + (if $lifecycle != null and $lifecycle.pod_restart.status == "skipped" then [{check: "lifecycle:pod_restart", reason: ($lifecycle.pod_restart.detail // "skipped")}] else [] end)) as $skipped |
 		($functional_breaches + $perf_breaches) as $breached |
 		{
 		  status: (if ($breached | length) > 0 then "fail" else "pass" end),
@@ -718,6 +833,7 @@ phase_gate() {
 		  functional: $fn,
 		  performance: $performance,
 		  performance_vs_baseline: $perf_cmp,
+		  lifecycle: $lifecycle,
 		  breached: $breached,
 		  skipped: $skipped,
 		  links: {run: $run_url}
@@ -814,6 +930,17 @@ phase_summary() {
 				"| \(.key) | \(.value.nodeA) ↔ \(.value.nodeB) | \(.value.payments_after_warmup) | \(.value.failed_after_warmup) | \(if .value.failure_pct == null then "n/a" else "\(.value.failure_pct * 100 | round / 100)%" end) | \(.value.payment_latency_p50_seconds // "n/a") | \(.value.payment_latency_p95_seconds // "n/a") | \(.value.payment_latency_a_to_b_p95_seconds // "n/a") | \(.value.payment_latency_b_to_a_p95_seconds // "n/a") | \(.value.invoice_latency_p95_seconds // "n/a") |"' "$r"
 			echo
 		fi
+		if [[ "$(jq '.lifecycle != null' "$r")" == true ]]; then
+			echo "### Lifecycle"
+			echo
+			echo "| Check | Status | Detail |"
+			echo "|---|---|---|"
+			jq -r '.lifecycle |
+				"| Pod restart (\(.pod_restart.node)) | \(.pod_restart.status) | \(if .pod_restart.seconds != null then "\(.pod_restart.seconds)s — " else "" end)\(.pod_restart.detail) |",
+				(.coop_close.channels | to_entries[] |
+				"| Co-op close (`\(.key)`) | \(if .value.ok then "pass" else "fail" end) | \(.value.phase)\(if .value.seconds != null then " (\(.value.seconds)s)" else "" end) |")' "$r"
+			echo
+		fi
 		echo "<details><summary>result.json</summary>"
 		echo
 		echo '```json'
@@ -853,6 +980,7 @@ case "$phase" in
 	scenario) phase_scenario ;;
 	bench) phase_bench ;;
 	soak) phase_soak ;;
+	lifecycle) phase_lifecycle ;;
 	gate) phase_gate ;;
 	teardown) phase_teardown ;;
 	summary) phase_summary ;;
@@ -863,6 +991,7 @@ case "$phase" in
 		phase_scenario
 		phase_bench
 		phase_soak
+		phase_lifecycle
 		phase_gate
 		;;
 	*) die "unknown phase: $phase" ;;

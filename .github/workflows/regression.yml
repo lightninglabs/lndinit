@@ -146,6 +146,9 @@ jobs:
           SOAK_MINUTES: ${{ inputs.soak_minutes }}
         run: .github/regression/run.sh soak
 
+      - name: Lifecycle checks
+        run: .github/regression/run.sh lifecycle
+
       - name: Gate
         run: .github/regression/run.sh gate
 
@@ -166,6 +169,7 @@ jobs:
             ${{ env.WORKDIR }}/result.json
             ${{ env.WORKDIR }}/timings.json
             ${{ env.WORKDIR }}/bench.json
+            ${{ env.WORKDIR }}/lifecycle.json
             ${{ env.WORKDIR }}/snapshots.jsonl
             ${{ env.WORKDIR }}/metrics/
           retention-days: 90
