@@ -435,63 +435,78 @@ phase_lifecycle() {
 	local restart_json='{"status":"skipped","node":"bob","seconds":null,"detail":"sandbox role lacks delete pods"}'
 	if can_i list pods && can_i delete pods; then
 		local node="bob" gen="soak-forward"
-		local old_pod before_ok t0 ok=true detail=""
-		old_pod=$(ks get pods -l "app=lnd,node=$node" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
-		before_ok=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
-		before_ok=${before_ok:-0}
-		if [[ -z "$old_pod" ]]; then
+		local old_pod="" before_ok=0 t0 ok=true detail=""
+		t0=$(now_s)
+		find_old_pod() {
+			old_pod=$(ks get pods -l "app=lnd,node=$node" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null || true)
+			[[ -n "$old_pod" ]]
+		}
+		if ! try_wait_for 30 "lnd pod for $node" find_old_pod; then
 			ok=false; detail="no lnd pod found for $node"
-		else
-			t0=$(now_s)
+		fi
+		if [[ "$ok" == true ]]; then
 			log "lifecycle: deleting pod $old_pod ($node) to test restart and channel reactivation"
 			ks delete pod "$old_pod" --wait=false >/dev/null || { ok=false; detail="failed to delete pod $old_pod"; }
-			if [[ "$ok" == true ]]; then
-				new_pod_ready() {
-					local np ready
-					np=$(ks get pods -l "app=lnd,node=$node" -o jsonpath="{.items[?(@.metadata.name!=\"$old_pod\")].metadata.name}" 2>/dev/null | awk '{print $1}')
-					[[ -n "$np" ]] || return 1
-					ready=$(ks get pod "$np" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
-					[[ "$ready" == True ]]
-				}
-				try_wait_for 300 "replacement pod for $node Ready" new_pod_ready || { ok=false; detail="replacement pod for $node did not become Ready"; }
-			fi
-			if [[ "$ok" == true ]]; then
-				node_synced() {
-					[[ "$(jget "$LNDNODES/$node" '{.status.phase}')" == Running && "$(jget "$LNDNODES/$node" '{.status.syncedToChain}')" == true ]]
-				}
-				try_wait_for 300 "$node Running and synced after restart" node_synced || { ok=false; detail="$node did not resync after restart"; }
-			fi
-			if [[ "$ok" == true ]]; then
-				local ch
-				for ch in alice-bob bob-alice bob-carol carol-bob; do
-					ch_open() { [[ "$(jget "$CHANNELS/$ch" '{.status.phase}')" == Open ]]; }
-					if ! try_wait_for 300 "channel/$ch Open after $node restart" ch_open; then
-						ok=false; detail="channel/$ch did not return to Open after $node restart"; break
-					fi
-				done
-			fi
-			if [[ "$ok" == true ]]; then
-				local target_ok=$(( before_ok + 10 ))
-				resumed() {
-					local cur
-					cur=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
-					(( ${cur:-0} >= target_ok ))
-				}
-				try_wait_for 300 "$gen to settle 10+ payments after $node restart" resumed || { ok=false; detail="$gen did not resume payments after $node restart"; }
-			fi
-			local secs=$(( $(now_s) - t0 ))
-			if [[ "$ok" == true ]]; then
-				local after_ok
-				after_ok=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
-				detail="restarted $node, channels reactivated, $gen resumed ($before_ok -> ${after_ok:-0})"
-				log "lifecycle: pod restart passed in ${secs}s ($detail)"
-				restart_json=$(jq -cn --arg node "$node" --argjson secs "$secs" --arg detail "$detail" \
-					'{status: "pass", node: $node, seconds: $secs, detail: $detail}')
-			else
-				log "lifecycle: pod restart FAILED after ${secs}s: $detail"
-				restart_json=$(jq -cn --arg node "$node" --argjson secs "$secs" --arg detail "$detail" \
-					'{status: "fail", node: $node, seconds: $secs, detail: $detail}')
-			fi
+		fi
+		if [[ "$ok" == true ]]; then
+			old_pod_gone() { ! ks get pod "$old_pod" >/dev/null 2>&1; }
+			try_wait_for 300 "old pod $old_pod to terminate" old_pod_gone || { ok=false; detail="old pod $old_pod did not terminate"; }
+		fi
+		if [[ "$ok" == true ]]; then
+			# Wait past one payment-runner status-patch interval (5s) after
+			# the old pod is gone so any payments forwarded by the old bob
+			# are already reflected before we record the post-delete baseline.
+			sleep 10
+			before_ok=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
+			before_ok=${before_ok:-0}
+			log "lifecycle: old pod $old_pod gone; post-delete $gen baseline is $before_ok"
+		fi
+		if [[ "$ok" == true ]]; then
+			new_pod_ready() {
+				local np ready
+				np=$(ks get pods -l "app=lnd,node=$node" -o jsonpath="{.items[?(@.metadata.name!=\"$old_pod\")].metadata.name}" 2>/dev/null | awk '{print $1}')
+				[[ -n "$np" ]] || return 1
+				ready=$(ks get pod "$np" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+				[[ "$ready" == True ]]
+			}
+			try_wait_for 300 "replacement pod for $node Ready" new_pod_ready || { ok=false; detail="replacement pod for $node did not become Ready"; }
+		fi
+		if [[ "$ok" == true ]]; then
+			node_synced() {
+				[[ "$(jget "$LNDNODES/$node" '{.status.phase}')" == Running && "$(jget "$LNDNODES/$node" '{.status.syncedToChain}')" == true ]]
+			}
+			try_wait_for 300 "$node Running and synced after restart" node_synced || { ok=false; detail="$node did not resync after restart"; }
+		fi
+		if [[ "$ok" == true ]]; then
+			local ch
+			for ch in alice-bob bob-alice bob-carol carol-bob; do
+				ch_open() { [[ "$(jget "$CHANNELS/$ch" '{.status.phase}')" == Open ]]; }
+				if ! try_wait_for 300 "channel/$ch Open after $node restart" ch_open; then
+					ok=false; detail="channel/$ch did not return to Open after $node restart"; break
+				fi
+			done
+		fi
+		if [[ "$ok" == true ]]; then
+			local target_ok=$(( before_ok + 10 ))
+			resumed() {
+				local cur
+				cur=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
+				(( ${cur:-0} >= target_ok ))
+			}
+			try_wait_for 300 "$gen to settle 10+ payments after $node restart" resumed || { ok=false; detail="$gen did not resume payments after $node restart"; }
+		fi
+		local secs=$(( $(now_s) - t0 ))
+		if [[ "$ok" == true ]]; then
+			local after_ok
+			after_ok=$(jget "$PAYMENTGENERATORS/$gen" '{.status.succeededPayments}')
+			detail="restarted $node, channels reactivated, $gen resumed ($before_ok -> ${after_ok:-0})"
+			log "lifecycle: pod restart passed in ${secs}s ($detail)"
+			restart_json=$(jq -cn --arg node "$node" --argjson secs "$secs" --arg detail "$detail" \
+				'{status: "pass", node: $node, seconds: $secs, detail: $detail}')
+		else
+			log "lifecycle: pod restart FAILED after ${secs}s: $detail"
+			restart_json=$(jq -cn --arg node "$node" --argjson secs "$secs" --arg detail "$detail" \
+				'{status: "fail", node: $node, seconds: $secs, detail: $detail}')
 		fi
 	else
 		log "lifecycle: pod restart skipped (sandbox role lacks delete pods)"
@@ -511,15 +526,22 @@ phase_lifecycle() {
 	done
 	for ch in "${close_channels[@]}"; do
 		[[ "$(jq -r --arg ch "$ch" '.[$ch].phase // ""' <<<"$close_results")" == "patch-failed" ]] && continue
-		ch_closed() {
+		ch_terminal() {
 			local p
 			p=$(jget "$CHANNELS/$ch" '{.status.phase}')
-			[[ "$p" == "Co-op Closed" || "$p" == "Closed" ]]
+			case "$p" in
+				"Co-op Closed"|"Force Closed"|"Breach Closed"|"Closed"|"Failed"|"Abandoned"|"Funding Canceled") return 0 ;;
+				*) return 1 ;;
+			esac
 		}
-		local ok_ch=true
-		try_wait_for 600 "channel/$ch Co-op Closed" ch_closed || { ok_ch=false; close_ok=false; }
-		local final_phase secs
+		try_wait_for 600 "channel/$ch to reach a terminal close phase" ch_terminal || true
+		local final_phase secs ok_ch=false
 		final_phase=$(jget "$CHANNELS/$ch" '{.status.phase}')
+		if [[ "$final_phase" == "Co-op Closed" ]]; then
+			ok_ch=true
+		else
+			close_ok=false
+		fi
 		secs=$(( $(now_s) - t_close ))
 		log "lifecycle: channel/$ch -> ${final_phase:-unknown} in ${secs}s (ok=$ok_ch)"
 		close_results=$(jq -cn --argjson acc "$close_results" --arg ch "$ch" \
