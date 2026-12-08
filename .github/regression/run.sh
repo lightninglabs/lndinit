@@ -185,7 +185,9 @@ phase_scenario() {
 	local cln_imgs eclair_imgs
 	cln_imgs=$(ks get "$CLNNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .status.image // null)}] | from_entries' 2>/dev/null) || cln_imgs='{}'
 	eclair_imgs=$(ks get "$ECLAIRNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .status.image // null)}] | from_entries' 2>/dev/null) || eclair_imgs='{}'
-	jq -cn --argjson cln "${cln_imgs:-{}}" --argjson eclair "${eclair_imgs:-{}}" '$cln + $eclair' > "$WORKDIR/peer-images.json"
+	[[ -n "$cln_imgs" ]] || cln_imgs='{}'
+	[[ -n "$eclair_imgs" ]] || eclair_imgs='{}'
+	jq -cn --argjson cln "$cln_imgs" --argjson eclair "$eclair_imgs" '$cln + $eclair' > "$WORKDIR/peer-images.json"
 	log "scenario healthy: $(jq -c . "$WORKDIR/timings.json")"
 }
 
