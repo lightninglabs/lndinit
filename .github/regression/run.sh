@@ -183,12 +183,19 @@ phase_scenario() {
 		  channel_open_seconds: $channels[0],
 		  first_payment_seconds: ([$generators[0][]] | max),
 		  soak_running_at: now | todate}' > "$WORKDIR/timings.json"
-	local cln_imgs eclair_imgs
-	cln_imgs=$(ks get "$CLNNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .status.image // null)}] | from_entries' 2>/dev/null) || cln_imgs='{}'
-	eclair_imgs=$(ks get "$ECLAIRNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .status.image // null)}] | from_entries' 2>/dev/null) || eclair_imgs='{}'
+	local cln_imgs eclair_imgs pod_imgs='{}'
+	cln_imgs=$(ks get "$CLNNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .spec.version // null)}] | from_entries' 2>/dev/null) || cln_imgs='{}'
+	eclair_imgs=$(ks get "$ECLAIRNODES" -o json 2>/dev/null | jq -c '[.items[] | {key: .metadata.name, value: (.spec.image // .spec.version // null)}] | from_entries' 2>/dev/null) || eclair_imgs='{}'
 	[[ -n "$cln_imgs" ]] || cln_imgs='{}'
 	[[ -n "$eclair_imgs" ]] || eclair_imgs='{}'
-	jq -cn --argjson cln "$cln_imgs" --argjson eclair "$eclair_imgs" '$cln + $eclair' > "$WORKDIR/peer-images.json"
+	# Prefer the actual running pod container image when readable, since
+	# CLNNode/EclairNode omit spec.image under the sandbox admission policy.
+	if can_i list pods; then
+		pod_imgs=$(ks get pods -l 'app in (cln,eclair)' -o json 2>/dev/null | jq -c '[.items[] | select(.metadata.labels.node != null) | {key: .metadata.labels.node, value: (.spec.containers[0].image // null)}] | from_entries' 2>/dev/null) || pod_imgs='{}'
+		[[ -n "$pod_imgs" ]] || pod_imgs='{}'
+	fi
+	jq -cn --argjson cln "$cln_imgs" --argjson eclair "$eclair_imgs" --argjson pods "$pod_imgs" \
+		'($cln + $eclair) | with_entries(.value = ($pods[.key] // .value))' > "$WORKDIR/peer-images.json"
 	log "scenario healthy: $(jq -c . "$WORKDIR/timings.json")"
 }
 
