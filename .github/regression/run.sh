@@ -12,6 +12,7 @@
 #   gate      judge the run, write result.json, exit 1 on a failure
 #   teardown  delete the Environment (always run, also on failure)
 #   summary   render result.json into the GitHub job summary
+#   notify    post one line about a failed run to the team chat (CI only)
 #   baseline  copy a result's performance numbers into baseline.json
 #
 # Inputs are environment variables; see README.md for the full list. State
@@ -24,7 +25,7 @@ here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 source "$here/lib.sh"
 
 phase=${1:-}
-[[ -n "$phase" ]] || die "usage: run.sh <cluster|setup|scenario|bench|soak|lifecycle|gate|teardown|summary|all|baseline <result.json>>"
+[[ -n "$phase" ]] || die "usage: run.sh <cluster|setup|scenario|bench|soak|lifecycle|gate|teardown|summary|notify|all|baseline <result.json>>"
 
 : "${IMAGE:=lightninglabs/lndinit}"
 : "${KIND:=release}"
@@ -972,6 +973,54 @@ phase_summary() {
 	} >> "$out"
 }
 
+# ----------------------------------------------------------------- notify
+# CI only, and only called once the job has failed, so a green run posts
+# nothing: send one line about the run to the cluster's notification webhook,
+# which relays it to the team chat. The webhook is an in-cluster service,
+# reached as the CI identity through the apiserver's service proxy;
+# NOTIFY_PATH is that proxy path,
+# /api/v1/namespaces/<namespace>/services/<service>:<port>/proxy/<endpoint>.
+# STEPS_JSON is the workflow's `steps` context and names the steps that
+# failed.
+phase_notify() {
+	if [[ -z "${NOTIFY_PATH:-}" ]]; then
+		log "NOTIFY_PATH is not set, no failure notification sent"
+		return 0
+	fi
+	[[ -f "$CI_KUBECONFIG" ]] ||
+		die "no cluster kubeconfig, so the notification webhook cannot be reached"
+
+	local r="$WORKDIR/result.json" steps=${STEPS_JSON:-} failed status=none what
+	[[ -n "$steps" ]] || steps='{}'
+	failed=$(jq -r '[to_entries[] | select(.value.outcome == "failure") | .key] | join(", ")' <<<"$steps")
+	if [[ -s "$r" ]]; then
+		status=$(jq -r .status "$r")
+	fi
+	# The gate judged the run and found a breach, or the gate passed and a
+	# later step failed, or the run broke before the gate could judge it.
+	case "$status" in
+		fail) what="gate breached: $(jq -r '[.breached[].check] | join(", ")' "$r")" ;;
+		pass) what="gate passed, but the job failed in: ${failed:-a later step}" ;;
+		*) what="no verdict, the run broke in: ${failed:-a step before the gate}" ;;
+	esac
+
+	# Link the attempt, not the run: after a retry the run page shows the
+	# latest attempt, which may be green.
+	local url=$RUN_URL
+	if [[ -n "$url" && -n "${GITHUB_RUN_ATTEMPT:-}" ]]; then
+		url+="/attempts/${GITHUB_RUN_ATTEMPT}"
+	fi
+	local msg="${KIND} ${IMAGE}:${IMAGE_TAG:-unknown} FAILED, ${what}.${url:+ $url}"
+
+	# The webhook takes a source label and a message; skip_sns keeps the line
+	# in the chat and out of the cluster's paging topic.
+	jq -n --arg host "lnd regression" --arg message "$msg" \
+		'{host: $host, message: $message, skip_sns: true}' > "$WORKDIR/notify.json"
+	kc create --raw "$NOTIFY_PATH" -f "$WORKDIR/notify.json" >/dev/null ||
+		die "the notification webhook did not accept the message"
+	log "failure notification sent: $msg"
+}
+
 # --------------------------------------------------------------- baseline
 phase_baseline() {
 	local r=${2:?usage: run.sh baseline <result.json>}
@@ -1006,6 +1055,7 @@ case "$phase" in
 	gate) phase_gate ;;
 	teardown) phase_teardown ;;
 	summary) phase_summary ;;
+	notify) phase_notify ;;
 	baseline) phase_baseline "$@" ;;
 	all)
 		trap 'phase_teardown' EXIT

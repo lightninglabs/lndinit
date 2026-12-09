@@ -79,6 +79,22 @@ the `lnd-regression-<tag>` artifact for 90 days: `result.json`,
 dashboards when filtered by namespace, since the nodes' lndmon
 ServiceMonitors carry the label the cluster's metrics agent selects on.
 
+## Failure notification
+
+A failed regression job posts one line to the team chat: the image, then
+either the checks the gate breached, or the step the run broke in before
+there was a verdict, and a link to the failed attempt. A passing run posts
+nothing, and neither does a cancelled one or a run started with `run.sh all`
+by hand.
+
+The workflow's last step, `run.sh notify`, runs only when an earlier step
+failed. It sends the line to the cluster's notification webhook, an
+in-cluster service, through the apiserver's service proxy as the CI
+identity; the secret `NOTIFY_PATH` names the webhook. Without the secret the
+step does nothing. A run that fails before the cluster is reachable (bad
+credentials, cluster down) cannot be reported this way and shows only on the
+workflow run, and so does a job whose runner was lost or timed out.
+
 ## Running by hand
 
 For a tag that is already on Docker Hub: Actions, "Regression test", "Run
@@ -145,6 +161,7 @@ Set up once on the cluster, outside this repository.
    `docker/v*` tags. Being secrets, region and cluster name are masked in
    logs. The job never holds any other cluster credential; inside the
    sandbox it acts as the runner ServiceAccount through a four-hour token.
+   The same user may also post to the notification webhook (item 7).
 5. **Nodes.** Sandbox pods cannot carry tolerations (operator admission
    policy), so they need untainted nodes; staging's general node groups
    are. `EclairNode` requires at least one `linux/amd64` node because
@@ -153,3 +170,11 @@ Set up once on the cluster, outside this repository.
    there older than three hours, for runs whose GitHub runner was lost
    before its own teardown step ran. The namespace is dedicated to these
    runs, so an Environment created by hand for debugging goes the same way.
+7. **Notification webhook** (optional). An in-cluster service that accepts
+   `POST` of `{"host": ..., "message": ..., "skip_sns": true}` and relays
+   the message to the team chat. The secret `NOTIFY_PATH`, in the `staging`
+   GitHub Environment, is its apiserver proxy path,
+   `/api/v1/namespaces/<namespace>/services/<service>:<port>/proxy/<endpoint>`,
+   and the CI identity needs `create` on `services/proxy` for exactly that
+   `<service>:<port>` in that namespace. The grant covers every endpoint of
+   the service, not only the one in the path.

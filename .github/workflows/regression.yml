@@ -16,6 +16,10 @@ name: Regression test
 # GitHub Environment, which only main and release tags may deploy to, so a
 # run started by hand from any other branch cannot reach them. docker.yml
 # passes them on with `secrets: inherit`.
+#
+# A failed run posts one line to the team chat through the cluster's
+# notification webhook (the optional NOTIFY_PATH secret, same Environment); a
+# green run posts nothing.
 
 on:
   workflow_call:
@@ -128,35 +132,44 @@ jobs:
           mask-aws-account-id: true
 
       - name: Cluster access
+        id: cluster
         env:
           EKS_CLUSTER_NAME: ${{ secrets.EKS_CLUSTER_NAME }}
         run: .github/regression/run.sh cluster
 
       - name: Create sandbox (Environment)
+        id: setup
         run: .github/regression/run.sh setup
 
       - name: Deploy scenario and wait for readiness
+        id: scenario
         run: .github/regression/run.sh scenario
 
       - name: Throughput benchmark
+        id: bench
         run: .github/regression/run.sh bench
 
       - name: Soak
+        id: soak
         env:
           SOAK_MINUTES: ${{ inputs.soak_minutes }}
         run: .github/regression/run.sh soak
 
       - name: Lifecycle checks
+        id: lifecycle
         run: .github/regression/run.sh lifecycle
 
       - name: Gate
+        id: gate
         run: .github/regression/run.sh gate
 
       - name: Delete sandbox
+        id: teardown
         if: always()
         run: .github/regression/run.sh teardown
 
       - name: Job summary
+        id: summary
         if: always()
         run: .github/regression/run.sh summary
 
@@ -174,3 +187,12 @@ jobs:
             ${{ env.WORKDIR }}/metrics/
           retention-days: 90
           if-no-files-found: ignore
+
+      # Failures only. The ids on the steps above are what `steps` lists, so
+      # the message can say where the run broke.
+      - name: Notify on failure
+        if: failure()
+        env:
+          NOTIFY_PATH: ${{ secrets.NOTIFY_PATH }}
+          STEPS_JSON: ${{ toJSON(steps) }}
+        run: .github/regression/run.sh notify
