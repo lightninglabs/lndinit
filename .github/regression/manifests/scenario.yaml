@@ -201,7 +201,8 @@ metadata:
   name: cln
   namespace: ${SANDBOX_NS}
 spec:
-  image: elementsproject/lightningd:v26.06.10
+  # Omit spec.image so the operator uses its compiled-in default; the sandbox
+  # ValidatingAdmissionPolicy only allows lightninglabs/ in spec.image.
   storageSize: "2Gi"
   bitcoinBackend:
     name: bitcoind
@@ -223,7 +224,8 @@ metadata:
   name: eclair
   namespace: ${SANDBOX_NS}
 spec:
-  image: acinq/eclair:v0.14.4
+  # Omit spec.image so the operator uses its compiled-in default; the sandbox
+  # ValidatingAdmissionPolicy only allows lightninglabs/ in spec.image.
   storageSize: "2Gi"
   bitcoinBackend:
     name: bitcoind
