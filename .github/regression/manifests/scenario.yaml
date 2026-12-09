@@ -419,3 +419,23 @@ spec:
     limits:
       cpu: "500m"
       memory: "128Mi"
+---
+# Automated on-chain channel cycling (open -> co-op close -> reopen) between
+# carol (SQLite kvdb) and cln (Core Lightning). Neither has a direct generator
+# between them, so it exercises repeated on-chain opens, closes, and sweeps
+# without shortcutting soak-forward or fighting active HTLCs.
+apiVersion: layer2.lightning.engineering/v1alpha1
+kind: ChannelLifecyclePolicy
+metadata:
+  name: cycle-carol-cln
+  namespace: ${SANDBOX_NS}
+spec:
+  channel:
+    initiator: carol
+    peer: cln
+    capacity: 500000
+    pushAmt: 250000
+  checkInterval: "10s"
+  cycleIntervalBlocks: 3
+  closeDurationBlocks: 2
+  historyLimit: 3
