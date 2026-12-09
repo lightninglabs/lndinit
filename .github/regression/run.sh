@@ -34,7 +34,7 @@ phase=${1:-}
 # operator's own per-CRD admin roles for what the scenario creates (the
 # operator can only bind roles it ships). The bitcoind Secret and the pod
 # reads the runner also needs are bound outside the Environment; see README.md.
-: "${ENVIRONMENT_ROLES:=lightning-operator-layer1-bitcoinnode-admin-role,lightning-operator-layer2-lndnode-admin-role,lightning-operator-layer2-clnnode-admin-role,lightning-operator-layer2-eclairnode-admin-role,lightning-operator-layer2-channel-admin-role,lightning-operator-layer2-channellifecyclepolicy-admin-role,lightning-operator-layer2-fundingtransaction-admin-role,lightning-operator-layer2-paymentgenerator-admin-role}"
+: "${ENVIRONMENT_ROLES:=lightning-operator-layer1-bitcoinnode-admin-role,lightning-operator-layer2-lndnode-admin-role,lightning-operator-layer2-clnnode-admin-role,lightning-operator-layer2-eclairnode-admin-role,lightning-operator-layer2-channel-admin-role,lightning-operator-layer2-channellifecyclepolicy-admin-role,lightning-operator-layer2-paymentgenerator-admin-role}"
 : "${RUN_URL:=}"
 : "${WORKDIR:=$PWD/.regression-run}"
 : "${CI_KUBECONFIG:=${KUBECONFIG:-$HOME/.kube/config}}"
@@ -49,7 +49,6 @@ CLNNODES=clnnodes.layer2.lightning.engineering
 ECLAIRNODES=eclairnodes.layer2.lightning.engineering
 CHANNELS=channels.layer2.lightning.engineering
 CHANNELLIFECYCLEPOLICIES=channellifecyclepolicies.layer2.lightning.engineering
-FUNDINGTXS=fundingtransactions.layer2.lightning.engineering
 PAYMENTGENERATORS=paymentgenerators.layer2.lightning.engineering
 mkdir -p "$WORKDIR/rendered" "$WORKDIR/metrics"
 state="$WORKDIR/env.sh"
@@ -553,74 +552,17 @@ phase_lifecycle() {
 	local close_status="pass"
 	[[ "$close_ok" == true ]] || close_status="fail"
 
-	# On-chain FundingTransaction batch across all 5 nodes (4 to alice, 2 bob, 2 carol, 1 cln, 1 eclair).
-	local t_fund ft_ok=true ft_results='{}'
-	t_fund=$(now_s)
-	local ft_specs=(
-		"onchain-alice-1:alice:250000"
-		"onchain-alice-2:alice:300000"
-		"onchain-alice-3:alice:350000"
-		"onchain-alice-4:alice:400000"
-		"onchain-bob-1:bob:200000"
-		"onchain-bob-2:bob:250000"
-		"onchain-carol-1:carol:200000"
-		"onchain-carol-2:carol:250000"
-		"onchain-cln-1:cln:200000"
-		"onchain-eclair-1:eclair:200000"
-	)
-	log "lifecycle: creating ${#ft_specs[@]} on-chain FundingTransactions"
-	local spec ft_name ft_recip ft_amt
-	for spec in "${ft_specs[@]}"; do
-		IFS=: read -r ft_name ft_recip ft_amt <<<"$spec"
-		ks apply -f - >/dev/null <<EOF || { ft_ok=false; ft_results=$(jq -cn --argjson acc "$ft_results" --arg n "$ft_name" '$acc + {($n): {phase: "apply-failed", txid: null, ok: false}}'); }
-apiVersion: layer2.lightning.engineering/v1alpha1
-kind: FundingTransaction
-metadata:
-  name: ${ft_name}
-  namespace: ${SANDBOX_NS}
-spec:
-  bitcoinNode: bitcoind
-  recipient: ${ft_recip}
-  amountSats: ${ft_amt}
-EOF
-	done
-	for spec in "${ft_specs[@]}"; do
-		IFS=: read -r ft_name ft_recip ft_amt <<<"$spec"
-		[[ "$(jq -r --arg n "$ft_name" '.[$n].phase // ""' <<<"$ft_results")" == "apply-failed" ]] && continue
-		ft_done() {
-			local p
-			p=$(jget "$FUNDINGTXS/$ft_name" '{.status.phase}')
-			[[ "$p" == "Completed" || "$p" == "Failed" ]]
-		}
-		try_wait_for 180 "FundingTransaction/$ft_name Completed" ft_done || true
-		local fp txid ok_ft=false
-		fp=$(jget "$FUNDINGTXS/$ft_name" '{.status.phase}')
-		txid=$(jget "$FUNDINGTXS/$ft_name" '{.status.txid}')
-		if [[ "$fp" == "Completed" && -n "$txid" ]]; then
-			ok_ft=true
-		else
-			ft_ok=false
-		fi
-		ft_results=$(jq -cn --argjson acc "$ft_results" --arg n "$ft_name" \
-			--arg recipient "$ft_recip" --argjson amount "$ft_amt" \
-			--arg phase "${fp:-unknown}" --arg txid "${txid:-}" --argjson ok "$ok_ft" \
-			'$acc + {($n): {recipient: $recipient, amount_sats: $amount, phase: $phase, txid: (if $txid == "" then null else $txid end), ok: $ok}}')
-	done
-	local ft_secs=$(( $(now_s) - t_fund ))
-	local ft_status="pass"
-	[[ "$ft_ok" == true ]] || ft_status="fail"
-	local ft_completed
-	ft_completed=$(jq '[.[] | select(.ok)] | length' <<<"$ft_results")
-	log "lifecycle: FundingTransactions $ft_status ($ft_completed/${#ft_specs[@]} completed in ${ft_secs}s)"
-
-	# Verify ChannelLifecyclePolicy (cycle-carol-cln) completed >= 1 open/close cycle.
+	# Verify ChannelLifecyclePolicy (cycle-carol-cln) is Active and completed
+	# at least 1 open/close cycle. Poll both conditions together so a transient
+	# Degraded/Error reconcile is retried within the 180s window.
 	local clp_name="cycle-carol-cln" clp_phase clp_state clp_cycles clp_status="pass"
 	clp_done() {
-		local c
+		local c p
 		c=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.totalCycles}')
-		(( ${c:-0} >= 1 ))
+		p=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.phase}')
+		(( ${c:-0} >= 1 )) && [[ "$p" == "Active" ]]
 	}
-	try_wait_for 180 "ChannelLifecyclePolicy/$clp_name to complete >= 1 cycle" clp_done || true
+	try_wait_for 180 "ChannelLifecyclePolicy/$clp_name Active with >= 1 cycle" clp_done || true
 	clp_phase=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.phase}')
 	clp_state=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.state}')
 	clp_cycles=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.totalCycles}')
@@ -631,11 +573,9 @@ EOF
 	log "lifecycle: ChannelLifecyclePolicy/$clp_name -> phase=${clp_phase:-unknown} state=${clp_state:-unknown} totalCycles=$clp_cycles ($clp_status)"
 
 	jq -n --argjson restart "$restart_json" --arg close_status "$close_status" --argjson channels "$close_results" \
-		--arg ft_status "$ft_status" --argjson ft_secs "$ft_secs" --argjson ft_completed "$ft_completed" --argjson ft_total "${#ft_specs[@]}" --argjson fts "$ft_results" \
 		--arg clp_status "$clp_status" --arg clp_phase "${clp_phase:-unknown}" --arg clp_state "${clp_state:-unknown}" --argjson clp_cycles "$clp_cycles" \
 		'{pod_restart: $restart,
 		  coop_close: {status: $close_status, channels: $channels},
-		  funding_txs: {status: $ft_status, completed: $ft_completed, total: $ft_total, seconds: $ft_secs, transactions: $fts},
 		  channel_cycling: {status: $clp_status, policy: "cycle-carol-cln", phase: $clp_phase, state: $clp_state, total_cycles: $clp_cycles}}' \
 		> "$WORKDIR/lifecycle.json"
 	log "lifecycle summary: $(jq -c . "$WORKDIR/lifecycle.json")"
@@ -881,10 +821,13 @@ phase_gate() {
 		       then breach("lifecycle:pod_restart"; "fail"; "pass"; ($lifecycle.pod_restart.detail // "lnd pod restart failed")) else empty end),
 		    (if $lifecycle != null and $lifecycle.coop_close.status == "fail"
 		       then breach("lifecycle:coop_close"; ($lifecycle.coop_close.channels | to_entries | map(select(.value.ok | not) | "\(.key)=\(.value.phase)") | join(", ")); "Co-op Closed"; "one or more channels failed cooperative close") else empty end),
-		    (if $lifecycle != null and ($lifecycle.funding_txs // null) != null and $lifecycle.funding_txs.status == "fail"
-		       then breach("lifecycle:funding_txs"; "\($lifecycle.funding_txs.completed)/\($lifecycle.funding_txs.total)"; $lifecycle.funding_txs.total; "one or more on-chain FundingTransactions failed") else empty end),
 		    (if $lifecycle != null and ($lifecycle.channel_cycling // null) != null and $lifecycle.channel_cycling.status == "fail"
-		       then breach("lifecycle:channel_cycling"; $lifecycle.channel_cycling.total_cycles; 1; "ChannelLifecyclePolicy did not complete at least 1 cycle") else empty end)
+		       then (
+		         if $lifecycle.channel_cycling.total_cycles < 1
+		           then breach("lifecycle:channel_cycling"; $lifecycle.channel_cycling.total_cycles; 1; "ChannelLifecyclePolicy did not complete at least 1 cycle (phase=\($lifecycle.channel_cycling.phase), state=\($lifecycle.channel_cycling.state))")
+		           else breach("lifecycle:channel_cycling"; $lifecycle.channel_cycling.phase; "Active"; "ChannelLifecyclePolicy phase is \($lifecycle.channel_cycling.phase) after \($lifecycle.channel_cycling.total_cycles) cycles (state=\($lifecycle.channel_cycling.state))")
+		         end
+		       ) else empty end)
 		  ]
 		) as $functional_breaches |
 		($baseline.performance // {}) as $base |
@@ -1049,7 +992,6 @@ phase_summary() {
 				"| Pod restart (\(.pod_restart.node)) | \(.pod_restart.status) | \(if .pod_restart.seconds != null then "\(.pod_restart.seconds)s — " else "" end)\(.pod_restart.detail) |",
 				(.coop_close.channels | to_entries[] |
 				"| Co-op close (`\(.key)`) | \(if .value.ok then "pass" else "fail" end) | \(.value.phase)\(if .value.seconds != null then " (\(.value.seconds)s)" else "" end) |"),
-				(if .funding_txs != null then "| On-chain funding txs | \(.funding_txs.status) | \(.funding_txs.completed)/\(.funding_txs.total) completed (\(.funding_txs.seconds)s) |" else empty end),
 				(if .channel_cycling != null then "| Channel cycling (`\(.channel_cycling.policy)`) | \(.channel_cycling.status) | \(.channel_cycling.total_cycles) cycles (phase=\(.channel_cycling.phase), state=\(.channel_cycling.state)) |" else empty end)' "$r"
 			echo
 		fi

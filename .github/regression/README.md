@@ -19,7 +19,7 @@ the phases of `run.sh`.
 | `scenario` | apply `manifests/scenario.yaml`: regtest `BitcoinNode` (Bitcoin Core 31 with `txIndex: true`) mining every 30s, `LNDNode` alice (SQLite, native SQL), bob (bbolt) and carol (SQLite via kvdb) on the image under test, `CLNNode` cln and `EclairNode` eclair, balanced channels alice - bob - carol plus cln - alice and alice - eclair, a `ChannelLifecyclePolicy` (`cycle-carol-cln`) that continuously opens and closes a channel between carol and cln, and five continuous `PaymentGenerator`s: alice/bob directly, alice/carol forwarded through bob, alice/cln, alice/eclair, and cln/eclair forwarded through alice. Wait until every node is Running and synced, every static channel Open and all generators have settled a payment; record startup and channel open times | 5 to 25 min |
 | `bench` | after a 5 minute warm-up, run a batch `PaymentGenerator` that sends 1500 payments with no delay at concurrency 4, three times; the median payments/s is the throughput number | 5 to 10 min |
 | `soak` | continuous load for 60 minutes with a status snapshot every minute; at the end scrape lnd's own exporter and lndmon from each node pod and the soak runner's own metrics from its pod, all through the apiserver proxy, and scan logs for panics | 60 min |
-| `lifecycle` | post-soak lifecycle and on-chain checks (after soak scrapes so metrics stay untouched): delete `bob`'s lnd pod (when the sandbox role allows `delete pods`) and verify wallet unlock, chain resync, channel reactivation and resumed forwarding; request cooperative close (`desiredState: Closed`) on `carol-bob`, `cln-alice` and `alice-eclair` under live load and verify all reach `Co-op Closed`; submit a batch of 10 on-chain `FundingTransaction`s across all five nodes and verify all reach `Completed` with txids; and verify `ChannelLifecyclePolicy/cycle-carol-cln` completed at least one open/close cycle | 2 to 5 min |
+| `lifecycle` | post-soak lifecycle checks (after soak scrapes so metrics stay untouched): delete `bob`'s lnd pod (when the sandbox role allows `delete pods`) and verify wallet unlock, chain resync, channel reactivation and resumed forwarding; request cooperative close (`desiredState: Closed`) on `carol-bob`, `cln-alice` and `alice-eclair` under live load and verify all reach `Co-op Closed`; and verify `ChannelLifecyclePolicy/cycle-carol-cln` is `Active` and completed at least one open/close cycle | 2 to 5 min |
 | `gate` | compute the functional, lifecycle and performance signals, compare with `thresholds.json` and `baseline.json`, write `result.json`, fail the job on any breach | 1 min |
 | `teardown` | delete the `Environment`, which deletes the sandbox namespace and everything in it; runs on success, failure and cancellation | 1 to 5 min |
 
@@ -126,7 +126,7 @@ Set up once on the cluster, outside this repository.
    and a `ResourceQuota` capping how many Environments exist at once.
 3. **Roles.** The Environment binds the operator's own per-CRD admin roles
    for BitcoinNode, LNDNode, CLNNode, EclairNode, Channel,
-   ChannelLifecyclePolicy, FundingTransaction and PaymentGenerator
+   ChannelLifecyclePolicy and PaymentGenerator
    to the runner (`ENVIRONMENT_ROLES` in `run.sh`; the operator can only bind
    roles it ships). The scenario also creates the bitcoind RPC `Secret`, and
    the gate reads `pods`, `pods/log` and `pods/proxy`. Those come from a
