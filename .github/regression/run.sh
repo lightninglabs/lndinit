@@ -34,7 +34,7 @@ phase=${1:-}
 # operator's own per-CRD admin roles for what the scenario creates (the
 # operator can only bind roles it ships). The bitcoind Secret and the pod
 # reads the runner also needs are bound outside the Environment; see README.md.
-: "${ENVIRONMENT_ROLES:=lightning-operator-layer1-bitcoinnode-admin-role,lightning-operator-layer2-lndnode-admin-role,lightning-operator-layer2-clnnode-admin-role,lightning-operator-layer2-eclairnode-admin-role,lightning-operator-layer2-channel-admin-role,lightning-operator-layer2-paymentgenerator-admin-role}"
+: "${ENVIRONMENT_ROLES:=lightning-operator-layer1-bitcoinnode-admin-role,lightning-operator-layer2-lndnode-admin-role,lightning-operator-layer2-clnnode-admin-role,lightning-operator-layer2-eclairnode-admin-role,lightning-operator-layer2-channel-admin-role,lightning-operator-layer2-channellifecyclepolicy-admin-role,lightning-operator-layer2-paymentgenerator-admin-role}"
 : "${RUN_URL:=}"
 : "${WORKDIR:=$PWD/.regression-run}"
 : "${CI_KUBECONFIG:=${KUBECONFIG:-$HOME/.kube/config}}"
@@ -48,6 +48,7 @@ LNDNODES=lndnodes.layer2.lightning.engineering
 CLNNODES=clnnodes.layer2.lightning.engineering
 ECLAIRNODES=eclairnodes.layer2.lightning.engineering
 CHANNELS=channels.layer2.lightning.engineering
+CHANNELLIFECYCLEPOLICIES=channellifecyclepolicies.layer2.lightning.engineering
 PAYMENTGENERATORS=paymentgenerators.layer2.lightning.engineering
 mkdir -p "$WORKDIR/rendered" "$WORKDIR/metrics"
 state="$WORKDIR/env.sh"
@@ -168,7 +169,7 @@ phase_scenario() {
 	wait_all "$LNDNODES" '.status.phase == "Running" and .status.syncedToChain == true' lndnode "Running and synced"
 	wait_all "$CLNNODES" '.status.phase == "Running" and .status.syncedToChain == true' clnnode "Running and synced"
 	wait_all "$ECLAIRNODES" '.status.phase == "Running" and .status.syncedToChain == true' eclairnode "Running and synced"
-	wait_all "$CHANNELS" '.status.phase == "Open"' channel Open
+	wait_all "$CHANNELS" '.status.phase == "Open"' channel Open '(.metadata.labels["layer2.lightning.engineering/policy"] // "") == ""'
 	wait_all "$PAYMENTGENERATORS" '.spec.mode != "continuous" or .status.phase == "Running"' generator Running
 
 	jq -n \
@@ -199,17 +200,17 @@ phase_scenario() {
 	log "scenario healthy: $(jq -c . "$WORKDIR/timings.json")"
 }
 
-# wait_all <resource> <jq condition> <label> <state> polls the sandbox until
-# every object of the resource satisfies the condition, logging each one as
-# it gets there and recording its seconds since apply by name in
-# $WORKDIR/ready-<label>.json. Uses t0 and ready_timeout of the caller.
+# wait_all <resource> <jq condition> <label> <state> [jq filter] polls the
+# sandbox until every matching object of the resource satisfies the condition,
+# logging each one as it gets there and recording its seconds since apply by
+# name in $WORKDIR/ready-<label>.json. Uses t0 and ready_timeout of the caller.
 wait_all() {
-	local resource=$1 cond=$2 label=$3 state_desc=$4
+	local resource=$1 cond=$2 label=$3 state_desc=$4 filter=${5:-true}
 	local ready="$WORKDIR/ready-$label.json" deadline=$(( $(now_s) + ready_timeout ))
 	echo '{}' > "$ready"
 	while :; do
 		local items elapsed n
-		items=$(ks get "$resource" -o json 2>/dev/null | jq -c "[.items[] | {name: .metadata.name, ok: (($cond) // false)}]" 2>/dev/null) || items='[]'
+		items=$(ks get "$resource" -o json 2>/dev/null | jq -c "[.items[] | select($filter) | {name: .metadata.name, ok: (($cond) // false)}]" 2>/dev/null) || items='[]'
 		elapsed=$(( $(now_s) - t0 ))
 		for n in $(jq -r --slurpfile seen "$ready" '.[] | select(.ok) | .name | select(in($seen[0]) | not)' <<<"$items"); do
 			jq --arg n "$n" --argjson s "$elapsed" '.[$n] = $s' "$ready" > "$ready.tmp" && mv "$ready.tmp" "$ready"
@@ -353,7 +354,7 @@ snapshot() {
 	if [[ -n "$lnd_n" ]]; then
 		nodes=$(jq -cn --argjson a "$lnd_n" --argjson b "${cln_n:-[]}" --argjson c "${eclair_n:-[]}" '$a + $b + $c')
 	fi
-	channels=$(ks get "$CHANNELS" -o json 2>/dev/null | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase}]' 2>/dev/null) || channels=null
+	channels=$(ks get "$CHANNELS" -o json 2>/dev/null | jq -c '[.items[] | select((.metadata.labels["layer2.lightning.engineering/policy"] // "") == "") | {name: .metadata.name, phase: .status.phase}]' 2>/dev/null) || channels=null
 	jq -cn --arg ts "$(iso_now)" \
 		--argjson nodes "${nodes:-null}" \
 		--argjson channels "${channels:-null}" \
@@ -558,8 +559,31 @@ phase_lifecycle() {
 	local close_status="pass"
 	[[ "$close_ok" == true ]] || close_status="fail"
 
+	# Verify ChannelLifecyclePolicy (cycle-carol-cln) is Active and completed
+	# at least 1 open/close cycle. Poll both conditions together so a transient
+	# Degraded/Error reconcile is retried within the 180s window.
+	local clp_name="cycle-carol-cln" clp_phase clp_state clp_cycles clp_status="pass"
+	clp_done() {
+		local c p
+		c=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.totalCycles}')
+		p=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.phase}')
+		(( ${c:-0} >= 1 )) && [[ "$p" == "Active" ]]
+	}
+	try_wait_for 180 "ChannelLifecyclePolicy/$clp_name Active with >= 1 cycle" clp_done || true
+	clp_phase=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.phase}')
+	clp_state=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.state}')
+	clp_cycles=$(jget "$CHANNELLIFECYCLEPOLICIES/$clp_name" '{.status.totalCycles}')
+	clp_cycles=${clp_cycles:-0}
+	if (( clp_cycles < 1 )) || [[ "$clp_phase" != "Active" ]]; then
+		clp_status="fail"
+	fi
+	log "lifecycle: ChannelLifecyclePolicy/$clp_name -> phase=${clp_phase:-unknown} state=${clp_state:-unknown} totalCycles=$clp_cycles ($clp_status)"
+
 	jq -n --argjson restart "$restart_json" --arg close_status "$close_status" --argjson channels "$close_results" \
-		'{pod_restart: $restart, coop_close: {status: $close_status, channels: $channels}}' \
+		--arg clp_status "$clp_status" --arg clp_phase "${clp_phase:-unknown}" --arg clp_state "${clp_state:-unknown}" --argjson clp_cycles "$clp_cycles" \
+		'{pod_restart: $restart,
+		  coop_close: {status: $close_status, channels: $channels},
+		  channel_cycling: {status: $clp_status, policy: "cycle-carol-cln", phase: $clp_phase, state: $clp_state, total_cycles: $clp_cycles}}' \
 		> "$WORKDIR/lifecycle.json"
 	log "lifecycle summary: $(jq -c . "$WORKDIR/lifecycle.json")"
 }
@@ -803,7 +827,14 @@ phase_gate() {
 		    (if $lifecycle != null and $lifecycle.pod_restart.status == "fail"
 		       then breach("lifecycle:pod_restart"; "fail"; "pass"; ($lifecycle.pod_restart.detail // "lnd pod restart failed")) else empty end),
 		    (if $lifecycle != null and $lifecycle.coop_close.status == "fail"
-		       then breach("lifecycle:coop_close"; ($lifecycle.coop_close.channels | to_entries | map(select(.value.ok | not) | "\(.key)=\(.value.phase)") | join(", ")); "Co-op Closed"; "one or more channels failed cooperative close") else empty end)
+		       then breach("lifecycle:coop_close"; ($lifecycle.coop_close.channels | to_entries | map(select(.value.ok | not) | "\(.key)=\(.value.phase)") | join(", ")); "Co-op Closed"; "one or more channels failed cooperative close") else empty end),
+		    (if $lifecycle != null and ($lifecycle.channel_cycling // null) != null and $lifecycle.channel_cycling.status == "fail"
+		       then (
+		         if $lifecycle.channel_cycling.total_cycles < 1
+		           then breach("lifecycle:channel_cycling"; $lifecycle.channel_cycling.total_cycles; 1; "ChannelLifecyclePolicy did not complete at least 1 cycle (phase=\($lifecycle.channel_cycling.phase), state=\($lifecycle.channel_cycling.state))")
+		           else breach("lifecycle:channel_cycling"; $lifecycle.channel_cycling.phase; "Active"; "ChannelLifecyclePolicy phase is \($lifecycle.channel_cycling.phase) after \($lifecycle.channel_cycling.total_cycles) cycles (state=\($lifecycle.channel_cycling.state))")
+		         end
+		       ) else empty end)
 		  ]
 		) as $functional_breaches |
 		($baseline.performance // {}) as $base |
@@ -967,7 +998,8 @@ phase_summary() {
 			jq -r '.lifecycle |
 				"| Pod restart (\(.pod_restart.node)) | \(.pod_restart.status) | \(if .pod_restart.seconds != null then "\(.pod_restart.seconds)s — " else "" end)\(.pod_restart.detail) |",
 				(.coop_close.channels | to_entries[] |
-				"| Co-op close (`\(.key)`) | \(if .value.ok then "pass" else "fail" end) | \(.value.phase)\(if .value.seconds != null then " (\(.value.seconds)s)" else "" end) |")' "$r"
+				"| Co-op close (`\(.key)`) | \(if .value.ok then "pass" else "fail" end) | \(.value.phase)\(if .value.seconds != null then " (\(.value.seconds)s)" else "" end) |"),
+				(if .channel_cycling != null then "| Channel cycling (`\(.channel_cycling.policy)`) | \(.channel_cycling.status) | \(.channel_cycling.total_cycles) cycles (phase=\(.channel_cycling.phase), state=\(.channel_cycling.state)) |" else empty end)' "$r"
 			echo
 		fi
 		echo "<details><summary>result.json</summary>"

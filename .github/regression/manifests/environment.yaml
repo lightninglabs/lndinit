@@ -21,5 +21,6 @@ spec:
     count/lndnodes.layer2.lightning.engineering: "3"
     count/clnnodes.layer2.lightning.engineering: "1"
     count/eclairnodes.layer2.lightning.engineering: "1"
-    count/channels.layer2.lightning.engineering: "6"
+    count/channels.layer2.lightning.engineering: "12"
+    count/channellifecyclepolicies.layer2.lightning.engineering: "2"
     count/paymentgenerators.layer2.lightning.engineering: "9"
