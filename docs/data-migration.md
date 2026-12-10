@@ -18,7 +18,7 @@ such as the `channel.db` or `wallet.db` files) to another (for example the new
 
 To be able to execute the migration successfully you have to update to [LND 
 v0.19.0](https://github.com/lightningnetwork/lnd/releases/tag/untagged-6824d65b23dc77e94e22) 
-which makes sure that the intial pre-migration state of the kv-db is up to date.
+which makes sure that the initial pre-migration state of the kv-db is up to date.
 
 ### Using postgres as the destination remote database
 
@@ -154,7 +154,7 @@ migrated. It will verify the contents of the db.
 
 Make sure the whole migration process succeeds before starting the new node with
 the new underlying database. As mentioned above there are several database files
-at play here so all of them have to succeed to garantee a successful migration.
+at play here so all of them have to succeed to guarantee a successful migration.
 
 If the migration succeeded successfully and you see the following log entry of
 the migration tool you are good to go to start-up your lnd node with the new
