@@ -44,7 +44,7 @@ func (bp BucketPath) AppendBucket(bucket []byte) BucketPath {
 
 	// Create new string path.
 	newStringPath := bp.StringPath
-	if newStringPath != "" {
+	if len(bp.RawPath) > 0 {
 		newStringPath += "/"
 	}
 	newStringPath += loggableKeyName(bucket)
